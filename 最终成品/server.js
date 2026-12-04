@@ -388,11 +388,16 @@ function openTerminal(card, shell, mode) {
   const where = card.tool === 'cc' ? 'cli' : (mode === 'auto' ? (card.origin || 'cli') : (mode === 'app' ? 'app' : 'cli'));
   const cmd = commandOf(card, where);
   if (cmd.url) {   // 用系统的链接关联打开（例：codex://threads/<id> 交给 Codex 桌面版）
-    spawn('explorer.exe', [cmd.url], { detached: true, stdio: 'ignore' }).unref();
-    return '已经让 Codex 桌面版打开这段对话。如果弹出"无法安装"之类的错误，说明 codex:// 链接坏了，先在设置里改回命令行。';
+    const explorer = path.join(process.env.SystemRoot || 'C:/Windows', 'explorer.exe');
+    const p = spawn(explorer, [cmd.url], { detached: true, stdio: 'ignore' });
+    p.on('error', e => console.error('打开链接失败：', e.message));   // 不能让服务器因此退出
+    p.unref();
+    return '已经让 Codex 桌面版打开这段对话。如果没反应或报错，在设置里改回命令行。';
   }
   if (cmd.app) {
-    spawn(cmd.app, [], { detached: true, stdio: 'ignore' }).unref();
+    const p = spawn(cmd.app, [], { detached: true, stdio: 'ignore' });
+    p.on('error', e => console.error('打开应用失败：', e.message));
+    p.unref();
     return '已经打开 Antigravity 桌面版。它不能直接跳到这段对话，请在应用左侧找："' + card.title + '"';
   }
   const { exe, args } = cmd;
