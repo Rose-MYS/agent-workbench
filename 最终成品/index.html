@@ -130,6 +130,9 @@ const DEFAULTS = {
   busyMin: 3,                                     // Codex 几分钟内有新记录算"在干活"
   notifyRed: true, notifyDone: true,              // 弹提醒
   shell: 'powershell',                            // 进入时用哪种终端
+  openCodex: 'cli',                               // Codex 进入时打开：cli 命令行 / app 桌面版 / auto 在哪开的就回哪
+  openAgy: 'auto',                                // Antigravity 同上
+  oneshot: false,                                 // 也显示别的 agent 一次性调用产生的会话
 };
 let settings = loadSettings();
 function loadSettings() {
@@ -252,7 +255,7 @@ async function refresh() {
   try {
     const r = await fetch('/api/sessions?' + new URLSearchParams({
       tools: Object.keys(settings.tools).filter(k => settings.tools[k]).join(',') || 'cc',
-      days: settings.days, busy: settings.busyMin }), { cache: 'no-store' });
+      days: settings.days, busy: settings.busyMin, oneshot: settings.oneshot ? 1 : 0 }), { cache: 'no-store' });
     const data = await r.json();
     if (!r.ok) throw new Error(data.msg || '读取失败');
     lastData = data;
@@ -332,6 +335,7 @@ async function settingsDialog() {
      <select id="s_theme">${opt('dark', s.theme, '深色')}${opt('light', s.theme, '浅色')}${opt('system', s.theme, '跟随 Windows')}</select>
      <label>显示哪些工具的会话</label>
      <div class="chks">${chk('s_cc', s.tools.cc, 'Claude Code')}${chk('s_codex', s.tools.codex, 'Codex')}${chk('s_agy', s.tools.agy, 'Antigravity')}</div>
+     <div class="chks" style="margin-top:8px">${chk('s_oneshot', s.oneshot, '也显示别的 agent 一次性调用产生的会话（默认不显示，和 Claude Code 一样只列用过的会话）')}</div>
      <label>Codex、Antigravity 只显示最近几天的</label>
      <select id="s_days">${[1, 3, 7, 14, 30].map(d => opt(d, s.days, d + ' 天')).join('')}</select>
      <label>做完多久后收进"更早做完的"</label>
@@ -342,7 +346,11 @@ async function settingsDialog() {
      <select id="s_busy">${[1, 3, 5, 10].map(x => opt(x, s.busyMin, x + ' 分钟')).join('')}</select>
      <label>弹提醒</label>
      <div class="chks">${chk('s_nred', s.notifyRed, '有会话等你回答时')}${chk('s_ndone', s.notifyDone, '有会话做完时')}</div>
-     <label>进入会话时用哪种终端</label>
+     <label>Codex 的会话，回车进入时打开</label>
+     <select id="s_ocodex">${opt('cli', s.openCodex, '命令行（在终端里接着聊）')}${opt('app', s.openCodex, 'Codex 桌面版')}${opt('auto', s.openCodex, '自动：在哪开的就回哪')}</select>
+     <label>Antigravity 的会话，回车进入时打开</label>
+     <select id="s_oagy">${opt('cli', s.openAgy, '命令行（在终端里接着聊）')}${opt('app', s.openAgy, 'Antigravity 桌面版（要自己在应用里点开这段对话）')}${opt('auto', s.openAgy, '自动：在哪开的就回哪')}</select>
+     <label>用命令行打开时，用哪种终端</label>
      <select id="s_shell">${opt('powershell', s.shell, 'PowerShell')}${opt('cmd', s.shell, '命令提示符（cmd）')}</select>
      <div class="btns"><button data-v="reset">恢复默认</button><span style="flex:1"></span><button data-v="no">算了（Esc）</button><button data-v="ok" class="primary">保存</button></div>`,
     {
@@ -356,6 +364,7 @@ async function settingsDialog() {
         days: Number($('s_days').value), collapseHours: Number($('s_collapse').value),
         refreshSec: Number($('s_refresh').value), busyMin: Number($('s_busy').value),
         notifyRed: $('s_nred').checked, notifyDone: $('s_ndone').checked, shell: $('s_shell').value,
+        openCodex: $('s_ocodex').value, openAgy: $('s_oagy').value, oneshot: $('s_oneshot').checked,
       }),
     });
   if (!v) return;
@@ -373,7 +382,7 @@ async function act(name, c) {
   if (busy) return;
   if (name === 'open') {
     toast('正在打开…');
-    const d = await post('/api/open', { key: c.key, shell: settings.shell });
+    const d = await post('/api/open', { key: c.key, shell: settings.shell, open: { codex: settings.openCodex, agy: settings.openAgy } });
     return toast(d.msg || (d.ok ? '已打开' : '没打开'), !d.ok);
   }
   if (name === 'recent') {

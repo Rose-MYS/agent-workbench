@@ -47,9 +47,13 @@ function list(opts) {
       }
     } catch { /* 这份库读不了就跳过 */ } finally { try { conn && conn.close(); } catch { } }
   }
+  const claudeHome = path.join(os.homedir(), '.claude').toLowerCase();
   return [...best.values()].filter(r => UUID.test(r.conversation_id)).map(r => {
     let ws = []; try { ws = JSON.parse(r.workspace_uris || '[]'); } catch { }
     const cwd = ws.length ? uriToPath(ws[0]) : '';
+    // 学 Claude Code：只显示真正"用过"的会话。Claude 的后台作业在自己的临时文件夹里用 agy 一次性调用产生的对话默认不显示
+    const oneshot = r.source === 'CORTEX_TRAJECTORY_SOURCE_CLI' && cwd.toLowerCase().startsWith(claudeHome);
+    if (oneshot && !opts.oneshot) return null;
     const status = String(r.status || '');
     let color = 'green';
     if (/WAIT|BLOCK|PENDING/.test(status)) color = 'red';
@@ -71,17 +75,24 @@ function list(opts) {
       startedAt: 0,
       updatedAt: toMs(r.last_modified_time),
       canOpen: 'resume',
+      origin: r.source === 'CORTEX_TRAJECTORY_SOURCE_CLI' ? 'cli' : 'app',
       pid: null,
     };
-  });
+  }).filter(Boolean);
 }
 
 function recent() {
   return { ok: false, msg: 'Antigravity 的对话正文暂时读不了，按回车进入就能在终端里看', items: [] };
 }
 
-function command(card) {
+// where：'cli' 在终端里接着聊；'app' 打开 Antigravity 桌面版（它没有能直接跳到某段对话的链接，要自己在应用里点开）
+function command(card, where) {
   if (!UUID.test(card.id || '')) throw new Error('这个 Antigravity 对话的编号不对');
+  if (where === 'app') {
+    const app = path.join(process.env.LOCALAPPDATA || '', 'Programs', 'antigravity', 'Antigravity.exe');
+    if (!fs.existsSync(app)) throw new Error('没找到 Antigravity 桌面版');
+    return { app };
+  }
   const exe = path.join(process.env.LOCALAPPDATA || '', 'agy', 'bin', 'agy.exe');
   return { exe: fs.existsSync(exe) ? exe : 'agy', args: ['--conversation', card.id] };
 }

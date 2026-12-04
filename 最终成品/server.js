@@ -186,9 +186,9 @@ const ALL_TOOLS = ['cc', 'codex', 'agy'];
 function parseOpts(sp) {
   const num = (v, d, lo, hi) => { const n = Number(v); return Number.isFinite(n) && n >= lo && n <= hi ? n : d; };
   const tools = String(sp.get('tools') || ALL_TOOLS.join(',')).split(',').filter(t => ALL_TOOLS.includes(t));
-  return { tools: tools.length ? tools : ALL_TOOLS, days: num(sp.get('days'), 3, 1, 30), busyMin: num(sp.get('busy'), 3, 1, 60) };
+  return { tools: tools.length ? tools : ALL_TOOLS, days: num(sp.get('days'), 3, 1, 30), busyMin: num(sp.get('busy'), 3, 1, 60), oneshot: sp.get('oneshot') === '1' };
 }
-const OPEN_LOOKUP = { tools: ALL_TOOLS, days: 30, busyMin: 3 };   // 打开 / 操作时按最宽的范围找卡片
+const OPEN_LOOKUP = { tools: ALL_TOOLS, days: 30, busyMin: 3, oneshot: true };   // 打开 / 操作时按最宽的范围找卡片
 
 let listCache = new Map();   // 设置 -> { at, data }
 let lastErrors = {};
@@ -203,7 +203,7 @@ async function collect(opts = OPEN_LOOKUP) {
   }
   for (const t of ['codex', 'agy']) {
     if (!opts.tools.includes(t)) continue;
-    try { cards.push(...SOURCES[t].list({ days: opts.days, busyMin: opts.busyMin, clip, projectOf })); }
+    try { cards.push(...SOURCES[t].list({ days: opts.days, busyMin: opts.busyMin, oneshot: opts.oneshot, clip, projectOf })); }
     catch (e) { errors[t] = String(e.message || e).slice(0, 200); }
   }
   lastErrors = errors;
@@ -251,9 +251,10 @@ async function collectClaude() {
       updatedAt: updated,
       canOpen: isBg ? 'attach' : (a.pid ? 'focus' : 'none'),
       pid: a.pid || null,
+      used: !!(isBg || (t && (t.first || t.ask))),   // 你开的终端里还一句话没说过的，算"没用过"
     };
   });
-  return cards;
+  return cards.filter(c => c.used);
 }
 
 // ---------- 官方 claude 命令（第二版） ----------
@@ -374,16 +375,27 @@ function findWt() {
 }
 
 // 这张卡片在终端里要跑什么：{ exe, args }。args 里只有校验过的编号和固定的词
-function commandOf(card) {
+function commandOf(card, where) {
   if (card.tool === 'cc') {
     if (!/^[0-9a-f]{8}$/i.test(card.id || '')) throw new Error('这个会话没有可以接入的编号');
     return { exe: CLAUDE_EXE || 'claude', args: ['attach', card.id] };
   }
-  return SOURCES[card.tool].command(card);
+  return SOURCES[card.tool].command(card, where);
 }
 
-function openTerminal(card, shell) {
-  const { exe, args } = commandOf(card);
+// mode：设置里选的"进入时打开"——'cli' 命令行、'app' 桌面版、'auto' 在哪开的就回哪
+function openTerminal(card, shell, mode) {
+  const where = card.tool === 'cc' ? 'cli' : (mode === 'auto' ? (card.origin || 'cli') : (mode === 'app' ? 'app' : 'cli'));
+  const cmd = commandOf(card, where);
+  if (cmd.url) {   // 用系统的链接关联打开（例：codex://threads/<id> 交给 Codex 桌面版）
+    spawn('explorer.exe', [cmd.url], { detached: true, stdio: 'ignore' }).unref();
+    return '已经让 Codex 桌面版打开这段对话。如果弹出"无法安装"之类的错误，说明 codex:// 链接坏了，先在设置里改回命令行。';
+  }
+  if (cmd.app) {
+    spawn(cmd.app, [], { detached: true, stdio: 'ignore' }).unref();
+    return '已经打开 Antigravity 桌面版。它不能直接跳到这段对话，请在应用左侧找："' + card.title + '"';
+  }
+  const { exe, args } = cmd;
   const cwd = card.cwd && fs.existsSync(card.cwd) ? card.cwd : os.homedir();
   const wt = findWt();
   // 默认 PowerShell；也可以在设置里选"命令提示符"
@@ -506,7 +518,11 @@ const server = http.createServer(async (req, res) => {
         return json(res, 200, r);
       }
       const shell = input.shell === 'cmd' ? 'cmd' : 'powershell';
-      if (card.canOpen === 'attach' || card.canOpen === 'resume') return json(res, 200, { ok: true, msg: openTerminal(card, shell) });
+      if (card.canOpen === 'attach' || card.canOpen === 'resume') {
+        const modes = input.open && typeof input.open === 'object' ? input.open : {};
+        const mode = ['cli', 'app', 'auto'].includes(modes[card.tool]) ? modes[card.tool] : 'cli';
+        return json(res, 200, { ok: true, msg: openTerminal(card, shell, mode) });
+      }
       if (card.canOpen === 'focus') {
         const ok = await focusWindow(card.pid);
         return json(res, 200, ok

@@ -78,11 +78,12 @@ function list(opts) {
   const conn = new DatabaseSync(db, { readOnly: true });
   let rows;
   try {
-    rows = conn.prepare(`select id, rollout_path, cwd, title, name, first_user_message, updated_at_ms, created_at_ms
+    rows = conn.prepare(`select id, rollout_path, cwd, title, name, first_user_message, updated_at_ms, created_at_ms, originator
       from threads where archived = 0 and agent_path is null and attached_thread_parent_id is null and updated_at_ms > ?
       order by updated_at_ms desc limit 200`).all(Date.now() - opts.days * 86400000);
   } finally { conn.close(); }
-  return rows.filter(r => UUID.test(r.id)).map(r => {
+  // 学 Claude Code：只显示真正"用过"的会话。别的 agent 用 codex exec 一次性调用产生的对话（originator = codex_exec）默认不显示
+  return rows.filter(r => UUID.test(r.id) && (opts.oneshot || r.originator !== 'codex_exec')).map(r => {
     const rollout = cleanPath(r.rollout_path);
     const info = rolloutInfo(rollout) || {};
     const updated = Math.max(r.updated_at_ms || 0, info.mtime || 0);
@@ -106,6 +107,7 @@ function list(opts) {
       startedAt: r.created_at_ms || 0,
       updatedAt: updated,
       canOpen: 'resume',
+      origin: /desktop|app/i.test(r.originator || '') ? 'app' : 'cli',   // 在桌面版还是命令行里开的
       pid: null,
       rollout,
     };
@@ -147,8 +149,10 @@ function recent(card) {
   return { ok: true, items: items.reverse() };
 }
 
-function command(card) {
+// where：'cli' 在终端里接着聊；'app' 在 Codex 桌面版里打开这段对话（codex://threads/<id> 链接）
+function command(card, where) {
   if (!UUID.test(card.id || '')) throw new Error('这个 Codex 对话的编号不对');
+  if (where === 'app') return { url: 'codex://threads/' + card.id };
   const exe = path.join(process.env.APPDATA || '', 'npm', 'codex.cmd');
   return { exe: fs.existsSync(exe) ? exe : 'codex', args: ['resume', card.id] };
 }
