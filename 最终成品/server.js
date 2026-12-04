@@ -152,7 +152,7 @@ function endsWithQuestion(s) {
 //   yellow 正在干活：busy / working
 //   green  做完了 / 停着等你下一步
 function colorOf(a, job, lastText) {
-  const s = (job && job.state) || a.state || '';
+  const s = a.state || (job && job.state) || '';   // 官方清单优先，state.json 有时会滞后
   const st = a.status || '';
   if (s === 'blocked') return 'red';
   if (s === 'working' || st === 'busy') return 'yellow';
@@ -185,6 +185,7 @@ async function collect() {
     return {
       key: a.id || a.sessionId,
       id: a.id || null,
+      sessionId: a.sessionId,
       kind: a.kind,
       alive: !!a.pid,
       color,
@@ -201,6 +202,115 @@ async function collect() {
   });
   listCache = { at: Date.now(), data: { now: Date.now(), cards } };
   return listCache.data;
+}
+
+// ---------- 官方 claude 命令（第二版） ----------
+
+// 直接调用 claude.exe（不经过 cmd.exe），这样带用户文字的参数也不会被当成命令
+function findClaudeExe() {
+  const p = path.join(process.env.APPDATA || '', 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
+  return fs.existsSync(p) ? p : null;
+}
+const CLAUDE_EXE = findClaudeExe();
+const SHARE_PROJECTS = path.resolve(__dirname, '..', '..');   // D:\Claude\share\projects
+
+function runClaude(argv, opts = {}) {
+  return new Promise(resolve => {
+    if (!CLAUDE_EXE) return resolve({ ok: false, out: '找不到 claude.exe' });
+    execFile(CLAUDE_EXE, argv, { timeout: opts.timeout || 60000, windowsHide: true, cwd: opts.cwd, maxBuffer: 4 * 1024 * 1024 },
+      (err, stdout, stderr) => {
+        const out = ((stdout || '') + '\n' + (stderr || '')).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').trim();
+        resolve({ ok: !err, out });
+      });
+  });
+}
+
+async function doAction(card, action) {
+  if (card.kind !== 'background' || !/^[0-9a-f]{8}$/i.test(card.id || '')) {
+    return { ok: false, msg: '这个会话开在你自己的终端里，只能切过去，不能在这里停下或移走。' };
+  }
+  if (action === 'stop') {
+    if (!card.alive) return { ok: true, msg: '它本来就没在运行。' };
+    const r = await runClaude(['stop', card.id]);
+    return r.ok ? { ok: true, msg: '已停下。对话还在，点进去就能接着聊。' } : { ok: false, msg: '没停下：' + clip(r.out, 200) };
+  }
+  if (action === 'rm') {
+    if (card.alive && card.color === 'yellow') await runClaude(['stop', card.id]);
+    const r = await runClaude(['rm', card.id]);
+    if (r.ok) return { ok: true, msg: '已从列表移走。对话记录还在，以后用 claude --resume 能找回。' };
+    if (/unsaved|weren't checked|uncommitted|unpushed|discard/i.test(r.out)) {
+      return { ok: false, msg: '没移走：它的工作副本里有没保存或没推送的东西，删了会丢。需要的话告诉 Claude，让它先帮你检查。' };
+    }
+    return { ok: false, msg: '没移走：' + clip(r.out, 200) };
+  }
+  if (action === 'respawn') {
+    const r = await runClaude(['respawn', card.id], { timeout: 90000 });
+    return r.ok ? { ok: true, msg: '已用最新版 Claude Code 重启它。' } : { ok: false, msg: '没重启成功：' + clip(r.out, 200) };
+  }
+  return { ok: false, msg: '不认识这个操作' };
+}
+
+function projectFolders() {
+  try {
+    return fs.readdirSync(SHARE_PROJECTS, { withFileTypes: true })
+      .filter(d => d.isDirectory() && !d.name.startsWith('.')).map(d => d.name).sort().reverse();
+  } catch { return []; }
+}
+
+async function newSession(folder, prompt) {
+  prompt = String(prompt || '').trim();
+  if (!prompt) return { ok: false, msg: '请先写一句要它干什么' };
+  if (prompt.length > 4000) return { ok: false, msg: '这句话太长了，写短一点' };
+  if (folder && !projectFolders().includes(folder)) return { ok: false, msg: '找不到这个作业文件夹' };
+  const cwd = folder ? path.join(SHARE_PROJECTS, folder) : SHARE_PROJECTS;
+  const r = await runClaude(['--bg', prompt], { cwd, timeout: 60000 });
+  const id = (/\b([0-9a-f]{8})\b/.exec(r.out) || [])[1];
+  listCache.at = 0;
+  if (r.ok) return { ok: true, msg: '已开工' + (id ? '（编号 ' + id + '）' : '') + '，几秒后会出现新卡片。' };
+  if (/not trusted/i.test(r.out)) {
+    return { ok: false, msg: '没开起来：Claude 还没被允许在这个文件夹里干活。请先在这个文件夹里正常打开一次 Claude，在它问"是否信任这个文件夹"时选同意，再回来新开。也可以先选"projects 根目录"。' };
+  }
+  return { ok: false, msg: '没开起来：' + clip(r.out, 200) };
+}
+
+// 最近在干嘛：读对话记录结尾，翻成大白话
+function toolLine(b) {
+  const i = b.input || {};
+  const name = b.name || '';
+  if (name === 'Bash' || name === 'PowerShell') return '运行命令：' + (i.description || clip(i.command, 80));
+  if (name === 'Edit' || name === 'Write' || name === 'NotebookEdit') return '改文件：' + path.basename(i.file_path || i.notebook_path || '');
+  if (name === 'Read') return '看文件：' + path.basename(i.file_path || '');
+  if (name === 'Grep' || name === 'Glob') return '找东西：' + clip(i.pattern, 60);
+  if (name === 'WebSearch') return '上网搜：' + clip(i.query, 60);
+  if (name === 'WebFetch') return '看网页';
+  if (name === 'Agent' || name === 'Task') return '派帮手：' + clip(i.description, 60);
+  if (name === 'AskUserQuestion') return '问你问题';
+  if (/^mcp__claude-in-chrome/.test(name)) return '操作浏览器';
+  return '用工具：' + name.replace(/^mcp__/, '');
+}
+
+function recentOf(sessionId) {
+  const file = indexTranscripts().get(sessionId);
+  if (!file) return { ok: false, msg: '找不到它的对话记录', items: [] };
+  const lines = readChunk(file, true, 768 * 1024).split('\n');
+  const items = [];
+  for (let i = lines.length - 1; i >= 0 && items.length < 14; i--) {
+    let o; try { o = JSON.parse(lines[i]); } catch { continue; }
+    if (!o.message || o.isMeta) continue;
+    const at = o.timestamp ? Date.parse(o.timestamp) : 0;
+    const c = o.message.content;
+    if (o.type === 'user') {
+      const t = textOf(c);
+      if (isRealUserText(t)) items.push({ who: 'you', text: clip(t, 300), at });
+    } else if (o.type === 'assistant' && Array.isArray(c)) {
+      for (let k = c.length - 1; k >= 0; k--) {
+        const b = c[k];
+        if (b.type === 'text' && b.text.trim()) items.push({ who: 'it', text: clip(b.text, 400), at });
+        else if (b.type === 'tool_use') items.push({ who: 'tool', text: toolLine(b), at });
+      }
+    }
+  }
+  return { ok: true, items: items.reverse() };
 }
 
 // ---------- 打开终端 ----------
@@ -289,18 +399,40 @@ const server = http.createServer(async (req, res) => {
     if (req.method === 'GET' && url.pathname === '/api/sessions') {
       return json(res, 200, await collect());
     }
-    if (req.method === 'POST' && url.pathname === '/api/open') {
-      const origin = req.headers.origin;
-      if (req.headers['x-workbench'] !== '1' || (origin && !okOrigins.includes(origin))) {
-        return json(res, 403, { ok: false, msg: '拒绝' });
-      }
-      let body = '';
-      for await (const chunk of req) { body += chunk; if (body.length > 4096) break; }
-      let key; try { key = JSON.parse(body).key; } catch { }
+    if (req.method === 'GET' && url.pathname === '/api/projects') {
+      return json(res, 200, { folders: projectFolders() });
+    }
+    if (req.method === 'GET' && url.pathname === '/api/recent') {
+      const data = await collect();
+      const card = data.cards.find(c => c.key === url.searchParams.get('key'));
+      if (!card) return json(res, 404, { ok: false, msg: '找不到这个会话', items: [] });
+      return json(res, 200, recentOf(card.sessionId));
+    }
+    if (req.method !== 'POST') return send(res, 404, 'text/plain; charset=utf-8', 'not found');
+
+    // ---- 以下都是会"做事"的请求：只接受工作台页面自己发来的 ----
+    const origin = req.headers.origin;
+    if (req.headers['x-workbench'] !== '1' || (origin && !okOrigins.includes(origin))) {
+      return json(res, 403, { ok: false, msg: '拒绝' });
+    }
+    let body = '';
+    for await (const chunk of req) { body += chunk; if (body.length > 16384) break; }
+    let input = {}; try { input = JSON.parse(body) || {}; } catch { }
+
+    if (url.pathname === '/api/new') {
+      return json(res, 200, await newSession(typeof input.folder === 'string' ? input.folder : '', input.prompt));
+    }
+    if (url.pathname === '/api/open' || url.pathname === '/api/action') {
       listCache.at = 0;
       const data = await collect();
-      const card = data.cards.find(c => c.key === key);
+      const card = data.cards.find(c => c.key === input.key);
       if (!card) return json(res, 404, { ok: false, msg: '找不到这个会话，可能已经关掉了' });
+      if (url.pathname === '/api/action') {
+        if (!['stop', 'rm', 'respawn'].includes(input.action)) return json(res, 400, { ok: false, msg: '不认识这个操作' });
+        const r = await doAction(card, input.action);
+        listCache.at = 0;
+        return json(res, 200, r);
+      }
       if (card.canOpen === 'attach') return json(res, 200, { ok: true, msg: openTerminal(card) });
       if (card.canOpen === 'focus') {
         const ok = await focusWindow(card.pid);
