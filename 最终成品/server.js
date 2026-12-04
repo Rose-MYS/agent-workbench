@@ -142,19 +142,16 @@ function projectOf(cwds, texts) {
     const m = /[\\/]projects[\\/]([^\\/]+)/i.exec(cwd || '');
     if (m) return m[1].replace(/^\d{8}-/, '');
   }
-  const root = cwds.map(c => /^(.*[\\/]projects)[\\/]?$/i.exec(c || '')).find(Boolean);
-  if (root) {
-    let names = [];
-    try { names = fs.readdirSync(root[1], { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name); } catch { }
-    const text = texts.join('\n');
-    for (const n of names) {
-      const bare = n.replace(/^\d{8}-/, '');
-      const last = bare.split('-').pop();
-      if (text.includes(n) || text.includes(bare) || (last.length >= 4 && text.includes(last))) return bare;
-    }
-    return ROOT_LABEL;
+  // 不在某个作业文件夹里（projects 根目录，或 Codex / Antigravity 的别的文件夹）：看话里有没有提到某个作业
+  const text = texts.join('\n');
+  for (const n of projectFolders()) {
+    const bare = n.replace(/^\d{8}-/, '');
+    const last = bare.split('-').pop();
+    if (text.includes(n) || text.includes(bare) || (last.length >= 4 && text.includes(last))) return bare;
   }
-  return path.basename(cwds.find(Boolean) || '') || '其他';
+  if (cwds.some(c => /[\\/]projects[\\/]?$/i.test(c || ''))) return ROOT_LABEL;
+  const where = cwds.find(Boolean);
+  return where ? '其他文件夹：' + path.basename(where) : '其他';
 }
 
 
@@ -181,9 +178,43 @@ function colorOf(a, job, lastText) {
   return 'green';
 }
 
-let listCache = { at: 0, data: null };
-async function collect() {
-  if (listCache.data && Date.now() - listCache.at < LIST_CACHE_MS) return listCache.data;
+// ---------- 汇总各个工具的会话 ----------
+const SOURCES = { codex: require('./sources/codex'), agy: require('./sources/antigravity') };
+const ALL_TOOLS = ['cc', 'codex', 'agy'];
+
+// 页面传来的设置：非法值一律按默认
+function parseOpts(sp) {
+  const num = (v, d, lo, hi) => { const n = Number(v); return Number.isFinite(n) && n >= lo && n <= hi ? n : d; };
+  const tools = String(sp.get('tools') || ALL_TOOLS.join(',')).split(',').filter(t => ALL_TOOLS.includes(t));
+  return { tools: tools.length ? tools : ALL_TOOLS, days: num(sp.get('days'), 3, 1, 30), busyMin: num(sp.get('busy'), 3, 1, 60) };
+}
+const OPEN_LOOKUP = { tools: ALL_TOOLS, days: 30, busyMin: 3 };   // 打开 / 操作时按最宽的范围找卡片
+
+let listCache = new Map();   // 设置 -> { at, data }
+let lastErrors = {};
+async function collect(opts = OPEN_LOOKUP) {
+  const ck = JSON.stringify(opts);
+  const hit = listCache.get(ck);
+  if (hit && Date.now() - hit.at < LIST_CACHE_MS) return hit.data;
+  const cards = [];
+  const errors = {};
+  if (opts.tools.includes('cc')) {
+    try { cards.push(...await collectClaude()); } catch (e) { errors.cc = String(e.message || e).slice(0, 200); }
+  }
+  for (const t of ['codex', 'agy']) {
+    if (!opts.tools.includes(t)) continue;
+    try { cards.push(...SOURCES[t].list({ days: opts.days, busyMin: opts.busyMin, clip, projectOf })); }
+    catch (e) { errors[t] = String(e.message || e).slice(0, 200); }
+  }
+  lastErrors = errors;
+  const data = { now: Date.now(), cards, errors };
+  listCache.set(ck, { at: Date.now(), data });
+  if (listCache.size > 20) listCache = new Map([[ck, { at: Date.now(), data }]]);
+  return data;
+}
+const clearCache = () => listCache.clear();
+
+async function collectClaude() {
   const agents = await runAgentsList();
   const tmap = indexTranscripts();
   const cards = agents.map(a => {
@@ -205,6 +236,7 @@ async function collect() {
     return {
       key: a.id || a.sessionId,
       id: a.id || null,
+      tool: 'cc',
       sessionId: a.sessionId,
       kind: a.kind,
       alive: !!a.pid,
@@ -221,8 +253,7 @@ async function collect() {
       pid: a.pid || null,
     };
   });
-  listCache = { at: Date.now(), data: { now: Date.now(), cards } };
-  return listCache.data;
+  return cards;
 }
 
 // ---------- 官方 claude 命令（第二版） ----------
@@ -247,6 +278,7 @@ function runClaude(argv, opts = {}) {
 }
 
 async function doAction(card, action) {
+  if (card.tool !== 'cc') return { ok: false, msg: '停下、移走、升级重启目前只支持 Claude Code 的后台作业。' };
   if (card.kind !== 'background' || !/^[0-9a-f]{8}$/i.test(card.id || '')) {
     return { ok: false, msg: '这个会话开在你自己的终端里，只能切过去，不能在这里停下或移走。' };
   }
@@ -286,7 +318,7 @@ async function newSession(folder, prompt) {
   const cwd = folder ? path.join(SHARE_PROJECTS, folder) : SHARE_PROJECTS;
   const r = await runClaude(['--bg', prompt], { cwd, timeout: 60000 });
   const id = (/\b([0-9a-f]{8})\b/.exec(r.out) || [])[1];
-  listCache.at = 0;
+  clearCache();
   if (r.ok) return { ok: true, msg: '已开工' + (id ? '（编号 ' + id + '）' : '') + '，几秒后会出现新卡片。' };
   if (/not trusted/i.test(r.out)) {
     return { ok: false, msg: '没开起来：Claude 还没被允许在这个文件夹里干活。请先在这个文件夹里正常打开一次 Claude，在它问"是否信任这个文件夹"时选同意，再回来新开。也可以先选"projects 根目录"。' };
@@ -341,13 +373,24 @@ function findWt() {
   return process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WindowsApps', 'wt.exe') : null;
 }
 
-function openTerminal(card) {
-  if (!/^[0-9a-f]{8}$/i.test(card.id || '')) throw new Error('这个会话没有可以接入的编号');
+// 这张卡片在终端里要跑什么：{ exe, args }。args 里只有校验过的编号和固定的词
+function commandOf(card) {
+  if (card.tool === 'cc') {
+    if (!/^[0-9a-f]{8}$/i.test(card.id || '')) throw new Error('这个会话没有可以接入的编号');
+    return { exe: CLAUDE_EXE || 'claude', args: ['attach', card.id] };
+  }
+  return SOURCES[card.tool].command(card);
+}
+
+function openTerminal(card, shell) {
+  const { exe, args } = commandOf(card);
   const cwd = card.cwd && fs.existsSync(card.cwd) ? card.cwd : os.homedir();
   const wt = findWt();
-  // 用 PowerShell 打开；直接调用 claude.exe，id 已经校验过只含十六进制
-  const claudeCmd = CLAUDE_EXE ? `& '${CLAUDE_EXE.replace(/'/g, "''")}' attach ${card.id}` : `claude attach ${card.id}`;
-  const ps = ['powershell.exe', '-NoLogo', '-NoExit', '-Command', claudeCmd];
+  // 默认 PowerShell；也可以在设置里选"命令提示符"
+  const q = s => `'${String(s).replace(/'/g, "''")}'`;
+  const ps = shell === 'cmd'
+    ? ['cmd.exe', '/k', exe, ...args]
+    : ['powershell.exe', '-NoLogo', '-NoExit', '-Command', `& ${q(exe)} ${args.join(' ')}`];
   const title = '工作台 · ' + String(card.name || card.id).replace(/[;"]/g, ' ');   // 分号会被 wt 当成分隔符
   // 没有 Windows Terminal 时直接开 PowerShell 窗口（小服务器本身没有控制台，系统会给它新开一个）
   const plain = () => spawn(ps[0], ps.slice(1), { cwd, stdio: 'ignore', windowsHide: false }).unref();
@@ -359,6 +402,8 @@ function openTerminal(card) {
   } else {
     plain();
   }
+  if (card.tool === 'codex') return '已经打开新终端，在里面接着这段 Codex 对话。';
+  if (card.tool === 'agy') return '已经打开新终端，在里面接着这段 Antigravity 对话。如果是在 Antigravity 应用里开的，终端里可能找不到，那就回应用里看。';
   return '已经打开新终端，接进了这个会话。在里面按 ← 回到总览；直接关掉窗口也不会停掉它。';
 }
 
@@ -424,7 +469,7 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, 'text/html; charset=utf-8', fs.readFileSync(PAGE));
     }
     if (req.method === 'GET' && url.pathname === '/api/sessions') {
-      return json(res, 200, await collect());
+      return json(res, 200, await collect(parseOpts(url.searchParams)));
     }
     if (req.method === 'GET' && url.pathname === '/api/projects') {
       return json(res, 200, { folders: projectFolders() });
@@ -433,7 +478,7 @@ const server = http.createServer(async (req, res) => {
       const data = await collect();
       const card = data.cards.find(c => c.key === url.searchParams.get('key'));
       if (!card) return json(res, 404, { ok: false, msg: '找不到这个会话', items: [] });
-      return json(res, 200, recentOf(card.sessionId));
+      return json(res, 200, card.tool === 'cc' ? recentOf(card.sessionId) : SOURCES[card.tool].recent(card));
     }
     if (req.method !== 'POST') return send(res, 404, 'text/plain; charset=utf-8', 'not found');
 
@@ -450,17 +495,18 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, await newSession(typeof input.folder === 'string' ? input.folder : '', input.prompt));
     }
     if (url.pathname === '/api/open' || url.pathname === '/api/action') {
-      listCache.at = 0;
+      clearCache();
       const data = await collect();
       const card = data.cards.find(c => c.key === input.key);
       if (!card) return json(res, 404, { ok: false, msg: '找不到这个会话，可能已经关掉了' });
       if (url.pathname === '/api/action') {
         if (!['stop', 'rm', 'respawn'].includes(input.action)) return json(res, 400, { ok: false, msg: '不认识这个操作' });
         const r = await doAction(card, input.action);
-        listCache.at = 0;
+        clearCache();
         return json(res, 200, r);
       }
-      if (card.canOpen === 'attach') return json(res, 200, { ok: true, msg: openTerminal(card) });
+      const shell = input.shell === 'cmd' ? 'cmd' : 'powershell';
+      if (card.canOpen === 'attach' || card.canOpen === 'resume') return json(res, 200, { ok: true, msg: openTerminal(card, shell) });
       if (card.canOpen === 'focus') {
         const ok = await focusWindow(card.pid);
         return json(res, 200, ok

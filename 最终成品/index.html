@@ -31,6 +31,12 @@
   .theme { margin-left: auto; align-self: center; background: var(--panel); border: 1px solid var(--line); color: var(--muted);
     border-radius: 999px; padding: 3px 12px; cursor: pointer; font: inherit; font-size: 12px; }
   .theme:hover { color: var(--ink); }
+  #themeBtn { margin-left: auto; } #setBtn { margin-left: 0; }
+  .tag { display: inline-block; font-size: 11px; line-height: 16px; padding: 0 6px; margin-right: 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+  .tag-codex { color: #6ea8fe; border-color: rgba(110,168,254,.35); }
+  .tag-agy { color: #8fd18f; border-color: rgba(143,209,143,.35); }
+  .chks { display: flex; gap: 14px; flex-wrap: wrap; font-size: 13px; }
+  .modal label.chk { display: inline-flex; align-items: center; gap: 5px; margin: 0; color: var(--ink); font-size: 13px; }
   #findBar { display: none; margin: 0 20px 6px; padding: 7px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
   #findBar.on { display: flex; gap: 8px; align-items: center; }
   #findBar span { color: var(--muted); font-size: 13px; }
@@ -74,7 +80,7 @@
   #toast.warn { color: var(--red); }
   .mask { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: flex; align-items: center; justify-content: center; z-index: 4; }
   .modal { background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 16px; padding: 20px 22px;
-    width: min(480px, 92vw); box-shadow: 0 16px 48px rgba(0,0,0,.25); }
+    width: min(480px, 92vw); max-height: 90vh; overflow: auto; box-shadow: 0 16px 48px rgba(0,0,0,.25); }
   .modal h3 { margin: 0 0 10px; font: 17px Georgia, "Source Han Serif SC", "Noto Serif SC", "SimSun", serif; }
   .modal p { margin: 0 0 12px; font-size: 13.5px; color: var(--muted); }
   .modal label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 4px; }
@@ -90,18 +96,17 @@
 <header>
   <span class="brand">✻ agent 工作台</span>
   <span class="count" id="summary"></span>
-  <button class="theme" id="themeBtn" title="切换深色 / 浅色">☾ 深色</button>
+  <button class="theme" id="themeBtn" title="切换深色 / 浅色">☾ 深色</button><button class="theme" id="setBtn" title="设置（,）">⚙ 设置</button>
 </header>
 <div id="findBar"><span>查找</span><input id="search" placeholder="输入几个字，Esc 关闭" autocomplete="off"></div>
 <div id="notifyAsk" hidden>🔔 点这里开启提醒：有作业等你回答或做完时，屏幕右下角会弹通知</div>
 <main id="main"><div class="empty">正在读取这台电脑上的 Claude 会话…</div></main>
-<footer><b>↑↓</b> 选择 · <b>回车</b> 进入 · <b>空格</b> 最近 · <b>Ctrl+X ×2</b> 移走 · <b>S</b> 停下 · <b>Ctrl+U</b> 升级重启 · <b>P</b> 置顶 · <b>N</b> 新开 · <b>Ctrl+F</b> 查找</footer>
+<footer><b>↑↓</b> 选择 · <b>回车</b> 进入 · <b>空格</b> 最近 · <b>Ctrl+X ×2</b> 移走 · <b>S</b> 停下 · <b>Ctrl+U</b> 升级重启 · <b>P</b> 置顶 · <b>N</b> 新开 · <b>Ctrl+F</b> 查找 · <b>,</b> 设置</footer>
 <div id="toast"></div>
 <div id="modalRoot"></div>
 
 <script>
 const STATE_TEXT = { red: '等你回答', yellow: '在干活', green: '做完了' };
-const OLD_MS = 24 * 3600 * 1000;
 const ORDER = { red: 0, yellow: 1, green: 2 };
 let prevColors = null;      // key -> color，用来发现"刚变红 / 刚做完"
 let lastData = null;
@@ -115,14 +120,39 @@ let pins = new Set(JSON.parse(localStorage.getItem('pins') || '[]'));
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
-// ---------- 深色 / 浅色 ----------
-function applyTheme(t) {
+// ---------- 设置（只存在这个窗口里，不写任何文件） ----------
+const DEFAULTS = {
+  theme: 'dark',                                  // dark / light / system
+  tools: { cc: true, codex: true, agy: true },    // 显示哪些工具
+  days: 3,                                        // Codex / Antigravity 只显示最近几天
+  collapseHours: 24,                              // 做完多久后收进"更早做完的"
+  refreshSec: 5,                                  // 多久刷新一次
+  busyMin: 3,                                     // Codex 几分钟内有新记录算"在干活"
+  notifyRed: true, notifyDone: true,              // 弹提醒
+  shell: 'powershell',                            // 进入时用哪种终端
+};
+let settings = loadSettings();
+function loadSettings() {
+  let saved = {}; try { saved = JSON.parse(localStorage.getItem('settings') || '{}'); } catch { }
+  if (!saved.theme && localStorage.getItem('theme')) saved.theme = localStorage.getItem('theme');   // 兼容旧版
+  return { ...DEFAULTS, ...saved, tools: { ...DEFAULTS.tools, ...(saved.tools || {}) } };
+}
+function saveSettings() { localStorage.setItem('settings', JSON.stringify(settings)); }
+
+const systemDark = matchMedia('(prefers-color-scheme: dark)');
+function applyTheme() {
+  const t = settings.theme === 'system' ? (systemDark.matches ? 'dark' : 'light') : settings.theme;
   document.documentElement.dataset.theme = t;
   $('themeBtn').textContent = t === 'dark' ? '☾ 深色' : '☀ 浅色';
-  localStorage.setItem('theme', t);
 }
-applyTheme(localStorage.getItem('theme') || 'dark');
-$('themeBtn').onclick = () => applyTheme(document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark');
+systemDark.addEventListener('change', applyTheme);
+applyTheme();
+$('themeBtn').onclick = () => {
+  settings.theme = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+  saveSettings(); applyTheme();
+};
+const oldMs = () => settings.collapseHours * 3600 * 1000;
+const TOOL_NAME = { cc: 'Claude Code', codex: 'Codex', agy: 'Antigravity' };
 
 function ago(ms, now) {
   const d = Math.max(0, now - ms) / 1000;
@@ -152,7 +182,7 @@ function recentHtml() {
 function rowHtml(c, now) {
   const cls = ['row', c.color, selected === c.key ? 'sel' : '', armed && armed.key === c.key ? 'armed' : ''].join(' ');
   return `<div class="${cls}" data-key="${esc(c.key)}" title="${esc(c.cwd)}">
-    <span class="dot">●</span><span class="title">${pins.has(c.key) ? '📌 ' : ''}${esc(c.title)}</span><span class="when">${esc(ago(c.updatedAt, now))}</span>
+    <span class="dot">●</span><span class="title">${pins.has(c.key) ? '📌 ' : ''}${esc(c.title)}</span><span class="when">${c.tool !== 'cc' ? `<span class="tag tag-${c.tool}">${TOOL_NAME[c.tool]}</span>` : ''}${esc(ago(c.updatedAt, now))}</span>
     <span></span><span class="sub">${esc(subText(c))}</span>
     ${recentKey === c.key ? '<span></span>' + recentHtml() : ''}
   </div>`;
@@ -173,8 +203,8 @@ function render() {
   const shown = cards.filter(c => matches(c, q));
   const pinned = shown.filter(c => pins.has(c.key));
   const rest = shown.filter(c => !pins.has(c.key));
-  const fresh = rest.filter(c => !(c.color === 'green' && now - c.updatedAt > OLD_MS));
-  const old = rest.filter(c => c.color === 'green' && now - c.updatedAt > OLD_MS);
+  const fresh = rest.filter(c => !(c.color === 'green' && now - c.updatedAt > oldMs()));
+  const old = rest.filter(c => c.color === 'green' && now - c.updatedAt > oldMs());
   const groups = new Map();
   fresh.forEach(c => { if (!groups.has(c.project)) groups.set(c.project, []); groups.get(c.project).push(c); });
 
@@ -199,8 +229,8 @@ function notifyChanges() {
   if (prevColors) {
     for (const c of cards) {
       const before = prevColors.get(c.key);
-      if (c.color === 'red' && before !== 'red') pop('有作业在等你回答', c);
-      else if (c.color === 'green' && before === 'yellow') pop('有作业做完了', c);
+      if (c.color === 'red' && before !== 'red' && settings.notifyRed) pop('有作业在等你回答', c);
+      else if (c.color === 'green' && before === 'yellow' && settings.notifyDone) pop('有作业做完了', c);
     }
   }
   prevColors = cur;
@@ -220,7 +250,9 @@ function toast(msg, warn, ms) {
 
 async function refresh() {
   try {
-    const r = await fetch('/api/sessions', { cache: 'no-store' });
+    const r = await fetch('/api/sessions?' + new URLSearchParams({
+      tools: Object.keys(settings.tools).filter(k => settings.tools[k]).join(',') || 'cc',
+      days: settings.days, busy: settings.busyMin }), { cache: 'no-store' });
     const data = await r.json();
     if (!r.ok) throw new Error(data.msg || '读取失败');
     lastData = data;
@@ -255,7 +287,7 @@ function modal(html, opt) {
     document.addEventListener('keydown', onKey, true);
     root.querySelector('.mask').addEventListener('click', e => { if (e.target.classList.contains('mask')) close(null); });
     root.querySelectorAll('[data-v]').forEach(b => b.onclick = () => close(b.dataset.v === 'ok' ? (opt?.collect?.() ?? true) : null));
-    opt?.init?.(root);
+    opt?.init?.(root, close);
   });
 }
 const confirmBox = (title, body, okText) => modal(
@@ -289,13 +321,59 @@ async function newDialog() {
   setTimeout(refresh, 1500);
 }
 
+// ---------- 设置弹框 ----------
+async function settingsDialog() {
+  const s = settings;
+  const opt = (v, cur, text) => `<option value="${v}"${String(v) === String(cur) ? ' selected' : ''}>${text}</option>`;
+  const chk = (id, on, text) => `<label class="chk"><input type="checkbox" id="${id}"${on ? ' checked' : ''}> ${text}</label>`;
+  const v = await modal(
+    `<h3>设置</h3>
+     <label>外观</label>
+     <select id="s_theme">${opt('dark', s.theme, '深色')}${opt('light', s.theme, '浅色')}${opt('system', s.theme, '跟随 Windows')}</select>
+     <label>显示哪些工具的会话</label>
+     <div class="chks">${chk('s_cc', s.tools.cc, 'Claude Code')}${chk('s_codex', s.tools.codex, 'Codex')}${chk('s_agy', s.tools.agy, 'Antigravity')}</div>
+     <label>Codex、Antigravity 只显示最近几天的</label>
+     <select id="s_days">${[1, 3, 7, 14, 30].map(d => opt(d, s.days, d + ' 天')).join('')}</select>
+     <label>做完多久后收进"更早做完的"</label>
+     <select id="s_collapse">${[[6, '6 小时'], [12, '12 小时'], [24, '1 天'], [72, '3 天'], [168, '7 天']].map(([h, t]) => opt(h, s.collapseHours, t)).join('')}</select>
+     <label>多久刷新一次</label>
+     <select id="s_refresh">${[3, 5, 10, 30].map(x => opt(x, s.refreshSec, x + ' 秒')).join('')}</select>
+     <label>Codex 多少分钟内有新动静，算"在干活"</label>
+     <select id="s_busy">${[1, 3, 5, 10].map(x => opt(x, s.busyMin, x + ' 分钟')).join('')}</select>
+     <label>弹提醒</label>
+     <div class="chks">${chk('s_nred', s.notifyRed, '有会话等你回答时')}${chk('s_ndone', s.notifyDone, '有会话做完时')}</div>
+     <label>进入会话时用哪种终端</label>
+     <select id="s_shell">${opt('powershell', s.shell, 'PowerShell')}${opt('cmd', s.shell, '命令提示符（cmd）')}</select>
+     <div class="btns"><button data-v="reset">恢复默认</button><span style="flex:1"></span><button data-v="no">算了（Esc）</button><button data-v="ok" class="primary">保存</button></div>`,
+    {
+      init: (root, close) => root.querySelector('[data-v="reset"]').onclick = () => {
+        settings = { ...DEFAULTS, tools: { ...DEFAULTS.tools } }; saveSettings(); applyTheme(); startTimer();
+        close(null); prevColors = null; toast('已恢复默认设置'); refresh();
+      },
+      collect: () => ({
+        theme: $('s_theme').value,
+        tools: { cc: $('s_cc').checked, codex: $('s_codex').checked, agy: $('s_agy').checked },
+        days: Number($('s_days').value), collapseHours: Number($('s_collapse').value),
+        refreshSec: Number($('s_refresh').value), busyMin: Number($('s_busy').value),
+        notifyRed: $('s_nred').checked, notifyDone: $('s_ndone').checked, shell: $('s_shell').value,
+      }),
+    });
+  if (!v) return;
+  if (!v.tools.cc && !v.tools.codex && !v.tools.agy) { v.tools.cc = true; toast('至少要显示一种工具，已保留 Claude Code', true); }
+  else toast('设置已保存');
+  settings = { ...settings, ...v }; saveSettings(); applyTheme(); startTimer();
+  prevColors = null;   // 换了显示范围，不要把新出现的会话当成"刚变红"
+  refresh();
+}
+$('setBtn').onclick = settingsDialog;
+
 // ---------- 操作 ----------
 async function act(name, c) {
   if (!c) return toast('先选中一个会话');
   if (busy) return;
   if (name === 'open') {
     toast('正在打开…');
-    const d = await post('/api/open', { key: c.key });
+    const d = await post('/api/open', { key: c.key, shell: settings.shell });
     return toast(d.msg || (d.ok ? '已打开' : '没打开'), !d.ok);
   }
   if (name === 'recent') {
@@ -373,6 +451,7 @@ document.addEventListener('keydown', e => {
   if (k === 's') return act('stop', c);
   if (k === 'p') return act('pin', c);
   if (k === 'n') { e.preventDefault(); return newDialog(); }
+  if (k === ',') { e.preventDefault(); return settingsDialog(); }
   if (k === 'escape') { if ($('findBar').classList.contains('on')) return closeFind(); selected = null; recentKey = null; disarm(); render(); }
 });
 
@@ -395,7 +474,9 @@ if ('Notification' in window && Notification.permission === 'default') {
 }
 
 refresh();
-setInterval(() => { if (!busy) refresh(); }, 5000);
+let timer = null;
+function startTimer() { clearInterval(timer); timer = setInterval(() => { if (!busy) refresh(); }, settings.refreshSec * 1000); }
+startTimer();
 </script>
 </body>
 </html>
