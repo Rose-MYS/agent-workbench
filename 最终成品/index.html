@@ -117,6 +117,10 @@ let recentItems = null;
 let armed = null;           // 第一次按 Ctrl+X 后记下 { key, timer }
 let busy = false;
 let pins = new Set(JSON.parse(localStorage.getItem('pins') || '[]'));
+// Codex / Antigravity 的会话"移走"= 只从工作台隐藏（不动它们自己的记录）。记下移走时的更新时间，之后有新动静会重新出现
+let hiddenMap = JSON.parse(localStorage.getItem('hidden') || '{}');
+const isHidden = c => c.tool !== 'cc' && hiddenMap[c.key] && hiddenMap[c.key] >= c.updatedAt;
+const saveHidden = () => localStorage.setItem('hidden', JSON.stringify(hiddenMap));
 const $ = id => document.getElementById(id);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
@@ -196,7 +200,7 @@ const matches = (c, q) => !q || [c.title, c.detail, c.project, c.name].join(' ')
 function render() {
   if (!lastData) return;
   const now = lastData.now;
-  cards = lastData.cards.slice().sort((a, b) => ORDER[a.color] - ORDER[b.color] || b.updatedAt - a.updatedAt);
+  cards = lastData.cards.filter(c => !isHidden(c)).sort((a, b) => ORDER[a.color] - ORDER[b.color] || b.updatedAt - a.updatedAt);
   const n = { red: 0, yellow: 0, green: 0 };
   cards.forEach(c => n[c.color]++);
   $('summary').innerHTML = `<b class="c-red">● ${n.red}</b> 等你　<b class="c-yellow">● ${n.yellow}</b> 在干活　<b class="c-green">● ${n.green}</b> 做完`;
@@ -352,11 +356,15 @@ async function settingsDialog() {
      <select id="s_oagy">${opt('cli', s.openAgy, '命令行（在终端里接着聊）')}${opt('app', s.openAgy, 'Antigravity 桌面版（要自己在应用里点开这段对话）')}${opt('auto', s.openAgy, '自动：在哪开的就回哪')}</select>
      <label>用命令行打开时，用哪种终端</label>
      <select id="s_shell">${opt('powershell', s.shell, 'PowerShell')}${opt('cmd', s.shell, '命令提示符（cmd）')}</select>
-     <div class="btns"><button data-v="reset">恢复默认</button><span style="flex:1"></span><button data-v="no">算了（Esc）</button><button data-v="ok" class="primary">保存</button></div>`,
+     <div class="btns"><button data-v="reset">恢复默认</button>${Object.keys(hiddenMap).length ? `<button data-v="unhide">找回移走的 ${Object.keys(hiddenMap).length} 个会话</button>` : ''}<span style="flex:1"></span><button data-v="no">算了（Esc）</button><button data-v="ok" class="primary">保存</button></div>`,
     {
-      init: (root, close) => root.querySelector('[data-v="reset"]').onclick = () => {
-        settings = { ...DEFAULTS, tools: { ...DEFAULTS.tools } }; saveSettings(); applyTheme(); startTimer();
-        close(null); prevColors = null; toast('已恢复默认设置'); refresh();
+      init: (root, close) => {
+        root.querySelector('[data-v="reset"]').onclick = () => {
+          settings = { ...DEFAULTS, tools: { ...DEFAULTS.tools } }; saveSettings(); applyTheme(); startTimer();
+          close(null); prevColors = null; toast('已恢复默认设置'); refresh();
+        };
+        const u = root.querySelector('[data-v="unhide"]');
+        if (u) u.onclick = () => { hiddenMap = {}; saveHidden(); close(null); toast('移走的会话都找回来了'); render(); };
       },
       collect: () => ({
         theme: $('s_theme').value,
@@ -415,8 +423,17 @@ function disarm() { if (armed) { clearTimeout(armed.timer); armed = null; render
 
 function pressCtrlX(c) {
   if (!c) return toast('先选中一个会话');
-  if (c.kind !== 'background') return toast('这个会话开在你自己的终端里，不能在这里移走', true);
-  if (armed && armed.key === c.key) { disarm(); return act('rm', c); }
+  if (c.tool === 'cc' && c.kind !== 'background') return toast('这个会话开在你自己的终端里，不能在这里移走', true);
+  if (armed && armed.key === c.key) {
+    disarm();
+    if (c.tool !== 'cc') {   // 只从工作台隐藏
+      hiddenMap[c.key] = c.updatedAt; saveHidden();
+      if (selected === c.key) selected = null;
+      render();
+      return toast(`已从工作台移走「${c.title}」。${TOOL_NAME[c.tool]} 里的对话还在；它有新动静会自动回来，也可以在设置里恢复`, false, 6000);
+    }
+    return act('rm', c);
+  }
   disarm();
   armed = { key: c.key, timer: setTimeout(disarm, 3000) };
   render();
