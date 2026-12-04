@@ -80,14 +80,27 @@ function isRealUserText(t) {
   return s && !s.startsWith('<') && !s.startsWith('[Request interrupted') && !s.startsWith('This session is being continued');
 }
 
-const transcriptCache = new Map(); // file -> {key, mtime, first, last}
+// 一行对话记录里你亲手打的字：正常发的消息，或者 Claude 干活时你插进去的话
+function userTextOf(o) {
+  let t = '';
+  if (o.type === 'user' && o.message && !o.isMeta) t = textOf(o.message.content);
+  else if (o.type === 'attachment' && o.attachment && o.attachment.type === 'queued_command' &&
+    o.attachment.origin && o.attachment.origin.kind === 'human') t = o.attachment.prompt || '';
+  t = String(t).replace(/\[Image #\d+\]/g, '').trim();
+  return isRealUserText(t) ? t : '';
+}
+
+const transcriptCache = new Map(); // file -> {key, mtime, first, last, cwd, ask, custom}
 function transcriptInfo(file) {
   let st;
   try { st = fs.statSync(file); } catch { return null; }
   const key = st.size + ':' + st.mtimeMs;
   const hit = transcriptCache.get(file);
   if (hit && hit.key === key) return hit;
-  const info = { key, mtime: st.mtimeMs, first: '', last: '', cwd: '' };
+  const info = { key, mtime: st.mtimeMs, first: '', last: '', cwd: '', ask: '', custom: '' };
+  // 你在 Claude Code 里亲手改过的名字（中文的才用；英文短名多半是自动起的）
+  const ct = readJson(path.join(file.slice(0, -6), 'custom-title.json'));
+  if (ct && ct.by === 'user' && /[一-鿿]/.test(ct.customTitle || '')) info.custom = ct.customTitle;
   try {
     const head = readChunk(file, false, 256 * 1024).split('\n');
     for (const line of head) {
@@ -97,15 +110,24 @@ function transcriptInfo(file) {
         if (isRealUserText(t)) { info.first = t.trim(); break; }
       }
     }
-    const tail = readChunk(file, true, 512 * 1024).split('\n');
-    for (let i = tail.length - 1; i >= 0; i--) {
-      let o; try { o = JSON.parse(tail[i]); } catch { continue; }
-      if (!info.cwd && o.cwd) info.cwd = o.cwd;   // 它最后实际在哪个文件夹里干活
-      if (!info.last && o.type === 'assistant' && o.message) {
-        const t = textOf(o.message.content).trim();
-        if (t) info.last = t;
+    // 先读结尾 512KB；截图多的会话结尾很大，找不到你说的话再多读一些
+    for (const bytes of [512 * 1024, 4 * 1024 * 1024]) {
+      const tail = readChunk(file, true, bytes).split('\n');
+      for (let i = tail.length - 1; i >= 0; i--) {
+        let o; try { o = JSON.parse(tail[i]); } catch { continue; }
+        if (!info.cwd && o.cwd) info.cwd = o.cwd;   // 它最后实际在哪个文件夹里干活
+        if (!info.last && o.type === 'assistant' && o.message) {
+          const t = textOf(o.message.content).trim();
+          if (t) info.last = t;
+        }
+        // 你最近一次正经提的要求（"开工""要"这种短回复不算），代表它现在在做什么
+        if (!info.ask) {
+          const t = userTextOf(o);
+          if (t.length >= 6) info.ask = t;
+        }
+        if (info.cwd && info.last && info.ask) break;
       }
-      if (info.cwd && info.last) break;
+      if (info.ask || st.size <= bytes) break;
     }
   } catch { /* 读不了就留空 */ }
   transcriptCache.set(file, info);
@@ -139,7 +161,7 @@ function projectOf(cwds, texts) {
 const looksLikeSlug = s => !!s && !/[一-鿿\s]/.test(s);
 
 function clip(s, n) {
-  s = (s || '').replace(/```[\s\S]*?```/g, ' ').replace(/[#*`>|]/g, '').replace(/\s+/g, ' ').trim();
+  s = (s || '').replace(/```[\s\S]*?```/g, ' ').replace(/[#*`>|]/g, '').replace(/[─-╿]+/g, ' ').replace(/\s+/g, ' ').trim();
   return s.length > n ? s.slice(0, n) + '…' : s;
 }
 
@@ -189,7 +211,8 @@ async function collect() {
       kind: a.kind,
       alive: !!a.pid,
       color,
-      title: clip(((job && !looksLikeSlug(job.intent) && job.intent) || (t && t.first) || (job && job.intent) || a.name), 60),
+      // 标题 = 它现在在做的事：你改过的中文名 > 你最近一次提的要求 > 最开始那句话 > 自动起的名字
+      title: clip(((t && t.custom) || (t && t.ask) || (job && !looksLikeSlug(job.intent) && job.intent) || (t && t.first) || (job && job.intent) || a.name), 60),
       name: a.name || '',
       project: projectOf([t && t.cwd, a.cwd], [(job && job.intent) || '', (t && t.first) || '']),
       cwd: a.cwd,
@@ -296,13 +319,12 @@ function recentOf(sessionId) {
   const items = [];
   for (let i = lines.length - 1; i >= 0 && items.length < 14; i--) {
     let o; try { o = JSON.parse(lines[i]); } catch { continue; }
+    const at = Date.parse(o.timestamp || (o.attachment && o.attachment.timestamp) || '') || 0;
+    const said = userTextOf(o);
+    if (said) { items.push({ who: 'you', text: clip(said, 300), at }); continue; }
     if (!o.message || o.isMeta) continue;
-    const at = o.timestamp ? Date.parse(o.timestamp) : 0;
     const c = o.message.content;
-    if (o.type === 'user') {
-      const t = textOf(c);
-      if (isRealUserText(t)) items.push({ who: 'you', text: clip(t, 300), at });
-    } else if (o.type === 'assistant' && Array.isArray(c)) {
+    if (o.type === 'assistant' && Array.isArray(c)) {
       for (let k = c.length - 1; k >= 0; k--) {
         const b = c[k];
         if (b.type === 'text' && b.text.trim()) items.push({ who: 'it', text: clip(b.text, 400), at });
