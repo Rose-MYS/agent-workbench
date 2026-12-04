@@ -5,75 +5,84 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>agent 工作台</title>
 <style>
-  /* 两套配色：深色（默认）和浅色，右上角切换 */
+  /* 交互学 Claude Code 的 agent 总览；外观学 Claude 桌面版：暖色底、衬线标题、圆角、柔和 */
   :root[data-theme="dark"] {
-    --bg: #16181d; --panel: #1d2027; --ink: #e6e6e6; --muted: #868b96; --faint: #4a4f5a; --line: #2a2e37;
-    --sel: #2b3242; --accent: #d97757;
-    --red: #ff6b6b; --yellow: #f2c14e; --green: #5fd38d; --armed: #4a2326;
+    --bg: #262624; --panel: #30302e; --ink: #ecebe6; --muted: #a3a29c; --faint: #6f6e69; --line: #3b3b38; --hover: #2e2e2b;
+    --accent: #d97757;
+    --sel: #b1b9f9; --sel-bg: rgba(177, 185, 249, .12);      /* Claude Code 里选中项的淡紫蓝 */
+    --red: #ef7a72; --yellow: #e2b34a; --green: #7cc68f; --armed: rgba(239, 122, 114, .16);
   }
   :root[data-theme="light"] {
-    --bg: #f7f7f5; --panel: #ffffff; --ink: #1f2328; --muted: #6b7079; --faint: #b5b9c0; --line: #e4e4e0;
-    --sel: #e6ecf7; --accent: #c15f3c;
-    --red: #d1373c; --yellow: #b07800; --green: #2f8f4e; --armed: #fbe1e2;
+    --bg: #faf9f5; --panel: #ffffff; --ink: #29261b; --muted: #73726c; --faint: #b0aea5; --line: #e8e6dc; --hover: #f2f0e8;
+    --accent: #c96442;
+    --sel: #5769f7; --sel-bg: rgba(87, 105, 247, .09);
+    --red: #d1453b; --yellow: #b07d12; --green: #3f8f5a; --armed: rgba(209, 69, 59, .10);
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--ink);
-    font: 14px/1.5 "Cascadia Mono", Consolas, "Microsoft YaHei UI", monospace; }
-  header { position: sticky; top: 0; z-index: 2; background: var(--bg); padding: 12px 16px 8px; border-bottom: 1px solid var(--line);
-    display: flex; align-items: center; gap: 14px; }
-  .brand { color: var(--accent); font-weight: 700; }
+    font: 14px/1.55 "Segoe UI", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif; }
+  header { position: sticky; top: 0; z-index: 2; background: var(--bg); padding: 16px 20px 10px;
+    display: flex; align-items: baseline; gap: 16px; }
+  .brand { font-family: Georgia, "Source Han Serif SC", "Noto Serif SC", "SimSun", serif; font-size: 20px; color: var(--ink); }
+  .brand::first-letter { color: var(--accent); }
   .count { color: var(--muted); font-size: 13px; }
   .count b { font-weight: 600; }
   .c-red { color: var(--red); } .c-yellow { color: var(--yellow); } .c-green { color: var(--green); }
-  .theme { margin-left: auto; background: none; border: 1px solid var(--line); color: var(--muted); border-radius: 6px;
-    padding: 2px 8px; cursor: pointer; font: inherit; font-size: 12px; }
+  .theme { margin-left: auto; align-self: center; background: var(--panel); border: 1px solid var(--line); color: var(--muted);
+    border-radius: 999px; padding: 3px 12px; cursor: pointer; font: inherit; font-size: 12px; }
   .theme:hover { color: var(--ink); }
-  #findBar { display: none; padding: 8px 16px; border-bottom: 1px solid var(--line); }
+  #findBar { display: none; margin: 0 20px 6px; padding: 7px 12px; background: var(--panel); border: 1px solid var(--line); border-radius: 12px; }
   #findBar.on { display: flex; gap: 8px; align-items: center; }
-  #findBar span { color: var(--accent); }
+  #findBar span { color: var(--muted); font-size: 13px; }
   #search { flex: 1; font: inherit; background: transparent; border: none; outline: none; color: var(--ink); }
-  #notifyAsk { padding: 6px 16px; font-size: 12px; color: var(--muted); border-bottom: 1px solid var(--line); cursor: pointer; }
+  #notifyAsk { margin: 0 20px 6px; padding: 7px 12px; font-size: 12.5px; color: var(--muted); background: var(--panel);
+    border: 1px solid var(--line); border-radius: 12px; cursor: pointer; }
   #notifyAsk:hover { color: var(--ink); }
-  main { padding: 4px 0 52px; }
-  .group { padding: 14px 16px 4px; color: var(--muted); font-size: 12px; }
-  .row { display: grid; grid-template-columns: 18px 1fr auto; column-gap: 8px; padding: 5px 16px; cursor: default; user-select: none; border-left: 3px solid transparent; }
-  .row:hover { background: color-mix(in srgb, var(--sel) 45%, transparent); }
-  .row.sel { background: var(--sel); border-left-color: var(--accent); }
-  .row.armed { background: var(--armed); border-left-color: var(--red); }
-  .dot { line-height: 1.5; }
+  main { padding: 0 10px 56px; }
+  .group { padding: 16px 12px 4px; color: var(--muted); font-size: 12px; letter-spacing: .02em; }
+  .row { position: relative; display: grid; grid-template-columns: 16px 1fr auto; column-gap: 10px; padding: 8px 12px;
+    margin: 1px 0; border-radius: 10px; cursor: default; user-select: none; }
+  .row:hover { background: var(--hover); }
+  .row.sel { background: var(--sel-bg); }
+  .row.sel::before { content: '❯'; position: absolute; left: -2px; top: 8px; color: var(--sel); font-size: 12px; }
+  .row.sel .title { color: var(--sel); }
+  .row.armed { background: var(--armed); }
+  .dot { font-size: 10px; line-height: 22px; }
   .red .dot { color: var(--red); } .yellow .dot { color: var(--yellow); animation: blink 1.4s infinite; } .green .dot { color: var(--green); }
   @keyframes blink { 50% { opacity: .35; } }
-  .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .when { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+  .when { color: var(--faint); font-size: 12px; white-space: nowrap; }
   .sub { grid-column: 2 / 4; color: var(--muted); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .red .sub { color: var(--red); }
   .row.sel .sub { white-space: normal; }
-  .recent { grid-column: 2 / 4; margin-top: 6px; padding: 6px 0 2px; border-top: 1px dashed var(--line); font-size: 12.5px;
-    max-height: 320px; overflow: auto; user-select: text; }
-  .recent div { margin: 2px 0; }
-  .recent .you { color: var(--accent); }
-  .recent .tool { color: var(--muted); }
+  .recent { grid-column: 2 / 4; margin-top: 8px; padding: 10px 12px; background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; font-size: 13px; max-height: 340px; overflow: auto; user-select: text; }
+  .recent div { margin: 4px 0; }
+  .recent .you { background: var(--hover); border-radius: 8px; padding: 4px 8px; display: inline-block; }
+  .recent .tool { color: var(--faint); font-size: 12px; }
   .recent .it { color: var(--ink); }
-  details > summary { padding: 14px 16px 4px; color: var(--muted); font-size: 12px; cursor: pointer; list-style: none; }
+  details > summary { padding: 16px 12px 4px; color: var(--muted); font-size: 12px; cursor: pointer; list-style: none; }
   details > summary::before { content: '▸ '; } details[open] > summary::before { content: '▾ '; }
-  .empty { color: var(--muted); padding: 40px 16px; }
+  .empty { color: var(--muted); padding: 40px 12px; }
   footer { position: fixed; left: 0; right: 0; bottom: 0; background: var(--bg); border-top: 1px solid var(--line);
-    padding: 6px 16px; font-size: 12px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  footer b { color: var(--muted); font-weight: normal; }
-  #toast { position: fixed; left: 16px; right: 16px; bottom: 34px; padding: 7px 12px; border-radius: 6px; font-size: 13px;
-    background: var(--panel); color: var(--ink); border: 1px solid var(--line); opacity: 0; transition: opacity .15s; pointer-events: none; z-index: 5; }
+    padding: 7px 20px; font-size: 12px; color: var(--faint); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  footer b { color: var(--muted); font-weight: 500; }
+  #toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: 40px; max-width: 90%; padding: 9px 16px; border-radius: 12px; font-size: 13px;
+    background: var(--panel); color: var(--ink); border: 1px solid var(--line); box-shadow: 0 6px 24px rgba(0,0,0,.18);
+    opacity: 0; transition: opacity .15s; pointer-events: none; z-index: 5; }
   #toast.show { opacity: 1; }
-  #toast.warn { border-color: var(--red); color: var(--red); }
-  .mask { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; z-index: 4; }
-  .modal { background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 10px; padding: 16px 18px; width: min(480px, 92vw); }
-  .modal h3 { margin: 0 0 8px; font-size: 14px; color: var(--accent); }
-  .modal p { margin: 0 0 12px; font-size: 13px; }
-  .modal label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
-  .modal select, .modal textarea { width: 100%; font: inherit; font-size: 13px; background: var(--bg); color: var(--ink);
-    border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
-  .modal textarea { height: 90px; resize: vertical; }
-  .modal .btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 14px; }
-  .modal button { font: inherit; font-size: 12px; background: transparent; color: var(--muted); border: 1px solid var(--line); border-radius: 6px; padding: 4px 12px; cursor: pointer; }
+  #toast.warn { color: var(--red); }
+  .mask { position: fixed; inset: 0; background: rgba(0,0,0,.4); display: flex; align-items: center; justify-content: center; z-index: 4; }
+  .modal { background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 16px; padding: 20px 22px;
+    width: min(480px, 92vw); box-shadow: 0 16px 48px rgba(0,0,0,.25); }
+  .modal h3 { margin: 0 0 10px; font: 17px Georgia, "Source Han Serif SC", "Noto Serif SC", "SimSun", serif; }
+  .modal p { margin: 0 0 12px; font-size: 13.5px; color: var(--muted); }
+  .modal label { display: block; font-size: 12px; color: var(--muted); margin: 12px 0 4px; }
+  .modal select, .modal textarea { width: 100%; font: inherit; font-size: 13.5px; background: var(--bg); color: var(--ink);
+    border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; }
+  .modal textarea { height: 96px; resize: vertical; }
+  .modal .btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+  .modal button { font: inherit; font-size: 13px; background: transparent; color: var(--ink); border: 1px solid var(--line); border-radius: 10px; padding: 6px 14px; cursor: pointer; }
   .modal button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
 </style>
 </head>

@@ -336,21 +336,28 @@ function recentOf(sessionId) {
 // ---------- 打开终端 ----------
 
 function findWt() {
-  const p = path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WindowsApps', 'wt.exe');
-  return fs.existsSync(p) ? p : null;
+  // wt.exe 是应用别名（特殊链接），Node 的 existsSync / lstat 会误报"不存在"（实测），
+  // 所以不预先检查，直接启动；启动失败时 openTerminal 会退回普通 PowerShell 窗口
+  return process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Microsoft', 'WindowsApps', 'wt.exe') : null;
 }
 
 function openTerminal(card) {
   if (!/^[0-9a-f]{8}$/i.test(card.id || '')) throw new Error('这个会话没有可以接入的编号');
   const cwd = card.cwd && fs.existsSync(card.cwd) ? card.cwd : os.homedir();
   const wt = findWt();
+  // 用 PowerShell 打开；直接调用 claude.exe，id 已经校验过只含十六进制
+  const claudeCmd = CLAUDE_EXE ? `& '${CLAUDE_EXE.replace(/'/g, "''")}' attach ${card.id}` : `claude attach ${card.id}`;
+  const ps = ['powershell.exe', '-NoLogo', '-NoExit', '-Command', claudeCmd];
+  const title = '工作台 · ' + String(card.name || card.id).replace(/[;"]/g, ' ');   // 分号会被 wt 当成分隔符
+  // 没有 Windows Terminal 时直接开 PowerShell 窗口（小服务器本身没有控制台，系统会给它新开一个）
+  const plain = () => spawn(ps[0], ps.slice(1), { cwd, stdio: 'ignore', windowsHide: false }).unref();
   if (wt) {
-    spawn(wt, ['-w', 'new', '--title', '工作台 · ' + (card.name || card.id), '-d', cwd,
-      'cmd.exe', '/k', 'claude', 'attach', card.id],
-      { detached: true, stdio: 'ignore' }).unref();
+    // 起始目录用正斜杠：命令里带引号时 wt 会把反斜杠吃掉（实测 D:\a\b 变成 D:ab）
+    const p = spawn(wt, ['-w', 'new', '--title', title, '-d', cwd.replace(/\\/g, '/'), ...ps], { detached: true, stdio: 'ignore' });
+    p.on('error', plain);
+    p.unref();
   } else {
-    spawn('cmd.exe', ['/c', 'start', '"工作台"', '/d', cwd, 'cmd.exe', '/k', 'claude', 'attach', card.id],
-      { detached: true, stdio: 'ignore' }).unref();
+    plain();
   }
   return '已经打开新终端，接进了这个会话。在里面按 ← 回到总览；直接关掉窗口也不会停掉它。';
 }
