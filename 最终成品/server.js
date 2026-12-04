@@ -157,8 +157,6 @@ function projectOf(cwds, texts) {
   return path.basename(cwds.find(Boolean) || '') || '其他';
 }
 
-// 任务描述像 "some-slug" 这种英文短名时，不如用第一句话当标题
-const looksLikeSlug = s => !!s && !/[一-鿿\s]/.test(s);
 
 function clip(s, n) {
   s = (s || '').replace(/```[\s\S]*?```/g, ' ').replace(/[#*`>|]/g, '').replace(/[─-╿]+/g, ' ').replace(/\s+/g, ' ').trim();
@@ -211,8 +209,8 @@ async function collect() {
       kind: a.kind,
       alive: !!a.pid,
       color,
-      // 标题 = 它现在在做的事：你改过的中文名 > 你最近一次提的要求 > 最开始那句话 > 自动起的名字
-      title: clip(((t && t.custom) || (t && t.ask) || (job && !looksLikeSlug(job.intent) && job.intent) || (t && t.first) || (job && job.intent) || a.name), 60),
+      // 标题 = Claude Code 里这个会话的名字（和终端里显示的一样）；没有名字时才用你说过的话
+      title: clip(a.name || (t && t.custom) || (t && t.ask) || (job && job.intent) || (t && t.first) || '', 60),
       name: a.name || '',
       project: projectOf([t && t.cwd, a.cwd], [(job && job.intent) || '', (t && t.first) || '']),
       cwd: a.cwd,
