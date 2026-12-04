@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agent 工作台</title>
+<style>
+  :root {
+    --bg: #f5f5f2; --card: #fff; --ink: #1f2328; --muted: #6b7079; --line: #e3e3de;
+    --red: #d1373c; --red-bg: #fdeeee; --yellow: #c98a00; --yellow-bg: #fff6dd; --green: #2f8f4e; --green-bg: #eaf6ee;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink);
+    font: 14px/1.55 "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif; }
+  header { position: sticky; top: 0; z-index: 2; background: var(--bg); padding: 14px 16px 10px; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 17px; margin: 0 0 8px; display: flex; align-items: center; gap: 8px; }
+  h1 small { font-size: 12px; font-weight: normal; color: var(--muted); margin-left: auto; }
+  .summary { display: flex; gap: 8px; flex-wrap: wrap; }
+  .pill { padding: 3px 10px; border-radius: 999px; font-size: 13px; font-weight: 600; }
+  .pill.red { background: var(--red-bg); color: var(--red); }
+  .pill.yellow { background: var(--yellow-bg); color: var(--yellow); }
+  .pill.green { background: var(--green-bg); color: var(--green); }
+  .notice { margin-top: 8px; font-size: 13px; background: #eef3fb; color: #2c4a7a; padding: 6px 10px; border-radius: 8px; display: flex; gap: 8px; align-items: center; }
+  .notice button { margin-left: auto; }
+  main { padding: 6px 16px 40px; }
+  h2 { font-size: 13px; color: var(--muted); font-weight: 600; margin: 18px 0 8px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-left: 5px solid var(--line);
+    border-radius: 10px; padding: 10px 12px; margin-bottom: 8px; cursor: pointer; transition: box-shadow .15s; }
+  .card:hover { box-shadow: 0 2px 10px rgba(0,0,0,.08); }
+  .card.red { border-left-color: var(--red); background: linear-gradient(90deg, var(--red-bg), #fff 40%); }
+  .card.yellow { border-left-color: var(--yellow); }
+  .card.green { border-left-color: var(--green); }
+  .top { display: flex; gap: 8px; align-items: baseline; }
+  .state { font-size: 12px; font-weight: 700; white-space: nowrap; }
+  .red .state { color: var(--red); } .yellow .state { color: var(--yellow); } .green .state { color: var(--green); }
+  .title { font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .time { font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .detail { margin-top: 4px; color: #3d434b; font-size: 13px; }
+  .red .detail { color: #7a1f22; font-weight: 600; }
+  .meta { margin-top: 6px; font-size: 12px; color: var(--muted); display: flex; gap: 10px; align-items: center; }
+  .meta .go { margin-left: auto; color: #2c5cc5; }
+  .yellow .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--yellow); animation: blink 1.2s infinite; margin-right: 2px; }
+  @keyframes blink { 50% { opacity: .2; } }
+  details { margin-top: 18px; }
+  summary { cursor: pointer; color: var(--muted); font-size: 13px; }
+  .empty { text-align: center; color: var(--muted); padding: 50px 0; }
+  .error { background: var(--red-bg); color: var(--red); padding: 10px 12px; border-radius: 8px; margin-top: 12px; }
+  button { font: inherit; font-size: 12px; border: 1px solid #c9ced6; background: #fff; border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+  #toast { position: fixed; left: 50%; bottom: 18px; transform: translateX(-50%); max-width: 90%;
+    background: #1f2328; color: #fff; padding: 9px 14px; border-radius: 8px; font-size: 13px; opacity: 0; transition: opacity .2s; pointer-events: none; }
+  #toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🗂️ agent 工作台 <small id="updated">读取中…</small></h1>
+  <div class="summary" id="summary"></div>
+  <div class="notice" id="notifyAsk" hidden>
+    🔔 有作业等你回答时，可以在屏幕右下角弹提醒。<button id="notifyBtn">开启提醒</button>
+  </div>
+</header>
+<main id="main"><div class="empty">正在读取这台电脑上的 Claude 会话…</div></main>
+<div id="toast"></div>
+
+<script>
+const STATE_TEXT = { red: '🔴 等你回答', yellow: '🟡 在干活', green: '🟢 做完了' };
+const OLD_MS = 24 * 3600 * 1000;
+let prevColors = null;   // key -> color，用来发现"刚变红 / 刚做完"
+let lastCards = [];
+
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function ago(ms, now) {
+  const d = Math.max(0, now - ms) / 1000;
+  if (d < 60) return '刚刚';
+  if (d < 3600) return Math.floor(d / 60) + ' 分钟前';
+  if (d < 86400) return Math.floor(d / 3600) + ' 小时前';
+  return Math.floor(d / 86400) + ' 天前';
+}
+
+function stateText(c) {
+  if (c.color === 'green' && c.kind === 'interactive') return '🟢 停着，等你下一步';
+  return STATE_TEXT[c.color];
+}
+
+function hint(c) {
+  if (c.canOpen === 'attach') return '点卡片 → 打开终端接进去';
+  if (c.canOpen === 'focus') return '点卡片 → 切到它的终端窗口';
+  return '';
+}
+
+function cardHtml(c, now) {
+  const where = c.kind === 'background' ? '后台作业' : '你开的终端';
+  const prefix = c.color !== 'red' ? '最近：' : (c.detail.startsWith('停在') ? '' : '在问你：');
+  const detail = c.detail ? prefix + c.detail : '还没说过话';
+  return `<div class="card ${c.color}" data-key="${esc(c.key)}" title="${esc(c.cwd)}">
+    <div class="top"><span class="state">${esc(stateText(c))}</span>
+      <span class="title">${esc(c.title)}</span><span class="time">${esc(ago(c.updatedAt, now))}</span></div>
+    ${detail ? `<div class="detail">${esc(detail)}</div>` : ''}
+    <div class="meta"><span>${where}</span><span>${esc(c.name)}</span><span class="go">${esc(hint(c))}</span></div>
+  </div>`;
+}
+
+const ORDER = { red: 0, yellow: 1, green: 2 };
+function render(data) {
+  const now = data.now;
+  const cards = data.cards.slice().sort((a, b) => ORDER[a.color] - ORDER[b.color] || b.updatedAt - a.updatedAt);
+  lastCards = cards;
+  const n = { red: 0, yellow: 0, green: 0 };
+  cards.forEach(c => n[c.color]++);
+  document.getElementById('summary').innerHTML =
+    `<span class="pill red">🔴 ${n.red} 个等你</span><span class="pill yellow">🟡 ${n.yellow} 个在干活</span><span class="pill green">🟢 ${n.green} 个做完</span>`;
+  document.title = n.red ? `(${n.red}) 有作业等你 · agent 工作台` : 'agent 工作台';
+  document.getElementById('updated').textContent = '每 5 秒自动刷新 · ' + new Date(now).toLocaleTimeString('zh-CN');
+
+  const fresh = cards.filter(c => !(c.color === 'green' && now - c.updatedAt > OLD_MS));
+  const old = cards.filter(c => c.color === 'green' && now - c.updatedAt > OLD_MS);
+
+  // 按项目分组；组的顺序跟着组里最急的那张卡
+  const groups = new Map();
+  fresh.forEach(c => { if (!groups.has(c.project)) groups.set(c.project, []); groups.get(c.project).push(c); });
+
+  let html = '';
+  if (!cards.length) html = '<div class="empty">现在没有 Claude 会话。开一个后台作业，这里就会出现卡片。</div>';
+  for (const [proj, list] of groups) {
+    html += `<h2>📁 ${esc(proj)}（${list.length}）</h2>` + list.map(c => cardHtml(c, now)).join('');
+  }
+  if (old.length) {
+    html += `<details><summary>更早做完的（${old.length} 个，超过一天，已收起）</summary>` +
+      old.map(c => cardHtml(c, now)).join('') + '</details>';
+  }
+  const open = document.querySelector('details')?.open;
+  document.getElementById('main').innerHTML = html;
+  if (open && document.querySelector('details')) document.querySelector('details').open = true;
+
+  notifyChanges(cards);
+}
+
+function notifyChanges(cards) {
+  const cur = new Map(cards.map(c => [c.key, c.color]));
+  if (prevColors) {
+    for (const c of cards) {
+      const before = prevColors.get(c.key);
+      if (c.color === 'red' && before !== 'red') pop('🔴 有作业在等你回答', `${c.project}：${c.title}`, c);
+      else if (c.color === 'green' && before === 'yellow') pop('🟢 有作业做完了', `${c.project}：${c.title}`, c);
+    }
+  }
+  prevColors = cur;
+}
+
+function pop(title, body, c) {
+  if (!('Notification' in window) || Notification.permission !== 'granted') return;
+  const n = new Notification(title, { body: body + (c.detail ? '\n' + c.detail : ''), tag: c.key, requireInteraction: c.color === 'red' });
+  n.onclick = () => { window.focus(); n.close(); };
+}
+
+function toast(msg) {
+  const t = document.getElementById('toast');
+  t.textContent = msg; t.classList.add('show');
+  clearTimeout(toast.timer); toast.timer = setTimeout(() => t.classList.remove('show'), 4500);
+}
+
+async function refresh() {
+  try {
+    const r = await fetch('/api/sessions', { cache: 'no-store' });
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.msg || '读取失败');
+    render(data);
+  } catch (e) {
+    document.getElementById('updated').textContent = '读取失败，5 秒后重试';
+    if (!lastCards.length) document.getElementById('main').innerHTML =
+      `<div class="error">读不到会话：${esc(e.message)}。确认 Claude Code 装好了，稍等会自动重试。</div>`;
+  }
+}
+
+document.getElementById('main').addEventListener('click', async e => {
+  const el = e.target.closest('.card');
+  if (!el) return;
+  const c = lastCards.find(x => x.key === el.dataset.key);
+  if (!c || c.canOpen === 'none') return toast('这个会话已经不在运行了');
+  toast('正在打开…');
+  try {
+    const r = await fetch('/api/open', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Workbench': '1' }, body: JSON.stringify({ key: c.key }) });
+    const d = await r.json();
+    toast(d.msg || (d.ok ? '已打开' : '没打开'));
+  } catch { toast('没打开：工作台的小服务器可能关掉了，请重新双击"启动工作台"'); }
+});
+
+if ('Notification' in window && Notification.permission === 'default') {
+  document.getElementById('notifyAsk').hidden = false;
+  document.getElementById('notifyBtn').onclick = async () => {
+    await Notification.requestPermission();
+    document.getElementById('notifyAsk').hidden = true;
+    if (Notification.permission === 'granted') toast('好了：有作业等你或做完时，右下角会弹提醒（窗口要开着，可以最小化）');
+  };
+}
+
+refresh();
+setInterval(refresh, 5000);
+</script>
+</body>
+</html>

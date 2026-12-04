@@ -1,13 +1,14 @@
 {
   "id": "20261204-工具-agent工作台",
-  "title": "20261204-工具-agent工作台",
-  "owner": "host-dsh",
-  "status": "planning",
+  "title": "agent 工作台",
+  "owner": "claude-host",
+  "status": "done",
   "created": "2026-12-04T18:55:07+08:00",
-  "note": "由 scaffold-projects.ps1 自动生成，可自行修改 title/owner/steps",
   "steps": [
-    { "id": 1, "desc": "定义目标与拆分工作", "assignee": "host-dsh", "status": "in_progress" },
-    { "id": 2, "desc": "各自实现", "assignee": "all", "status": "pending" }
+    { "id": 1, "desc": "确认第一版范围", "assignee": "Rose", "status": "done" },
+    { "id": 2, "desc": "写小服务器、页面、启动器", "assignee": "claude-host", "status": "done" },
+    { "id": 3, "desc": "实测：读会话、打开终端、安全检查", "assignee": "claude-host", "status": "done" },
+    { "id": 4, "desc": "第二版选题", "assignee": "Rose", "status": "pending" }
   ],
   "files": {},
   "notes": "files 里登记的文件只有 owner 能写，其他人只读"

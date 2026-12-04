@@ -1,0 +1,336 @@
+// agent 工作台 · 本机小服务器
+// 只读：把这台电脑上的 Claude Code 会话整理成卡片数据；唯一的"动作"是帮你打开一个终端窗口。
+// 只监听 127.0.0.1，别的电脑访问不到。不需要安装任何依赖，Node 自带的模块就够。
+'use strict';
+
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const { execFile, spawn } = require('child_process');
+
+const PORT = 4780;
+const HOST = '127.0.0.1';
+const CLAUDE_DIR = path.join(os.homedir(), '.claude');
+const JOBS_DIR = path.join(CLAUDE_DIR, 'jobs');
+const PROJECTS_DIR = path.join(CLAUDE_DIR, 'projects');
+const PAGE = path.join(__dirname, 'index.html');
+const IDLE_EXIT_MS = 15 * 60 * 1000;   // 窗口关掉 15 分钟后自动退出
+const LIST_CACHE_MS = 3000;
+
+const args = process.argv.slice(2);
+const OPEN_WINDOW = args.includes('--open');
+
+// ---------- 读取会话 ----------
+
+function runAgentsList() {
+  return new Promise((resolve, reject) => {
+    // claude 在 Windows 上是 claude.cmd，需要经过 cmd.exe；参数都是写死的常量
+    execFile('cmd.exe', ['/d', '/c', 'claude', 'agents', '--json', '--all'],
+      { timeout: 20000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
+      (err, stdout) => {
+        if (err) return reject(err);
+        try {
+          const start = stdout.indexOf('[');
+          resolve(JSON.parse(stdout.slice(start)));
+        } catch (e) { reject(e); }
+      });
+  });
+}
+
+function readJson(file) {
+  try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch { return null; }
+}
+
+// sessionId -> 对话记录文件路径
+function indexTranscripts() {
+  const map = new Map();
+  let dirs = [];
+  try { dirs = fs.readdirSync(PROJECTS_DIR, { withFileTypes: true }); } catch { return map; }
+  for (const d of dirs) {
+    if (!d.isDirectory()) continue;
+    const dir = path.join(PROJECTS_DIR, d.name);
+    let files = [];
+    try { files = fs.readdirSync(dir); } catch { continue; }
+    for (const f of files) if (f.endsWith('.jsonl')) map.set(f.slice(0, -6), path.join(dir, f));
+  }
+  return map;
+}
+
+function readChunk(file, fromEnd, bytes) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const size = fs.fstatSync(fd).size;
+    const len = Math.min(bytes, size);
+    const pos = fromEnd ? size - len : 0;
+    const buf = Buffer.alloc(len);
+    fs.readSync(fd, buf, 0, len, pos);
+    return buf.toString('utf8');
+  } finally { fs.closeSync(fd); }
+}
+
+function textOf(content) {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) return content.filter(b => b && b.type === 'text').map(b => b.text).join('\n');
+  return '';
+}
+
+function isRealUserText(t) {
+  const s = (t || '').trim();
+  return s && !s.startsWith('<') && !s.startsWith('[Request interrupted') && !s.startsWith('This session is being continued');
+}
+
+const transcriptCache = new Map(); // file -> {key, mtime, first, last}
+function transcriptInfo(file) {
+  let st;
+  try { st = fs.statSync(file); } catch { return null; }
+  const key = st.size + ':' + st.mtimeMs;
+  const hit = transcriptCache.get(file);
+  if (hit && hit.key === key) return hit;
+  const info = { key, mtime: st.mtimeMs, first: '', last: '', cwd: '' };
+  try {
+    const head = readChunk(file, false, 256 * 1024).split('\n');
+    for (const line of head) {
+      let o; try { o = JSON.parse(line); } catch { continue; }
+      if (o.type === 'user' && o.message && !o.isMeta) {
+        const t = textOf(o.message.content);
+        if (isRealUserText(t)) { info.first = t.trim(); break; }
+      }
+    }
+    const tail = readChunk(file, true, 512 * 1024).split('\n');
+    for (let i = tail.length - 1; i >= 0; i--) {
+      let o; try { o = JSON.parse(tail[i]); } catch { continue; }
+      if (!info.cwd && o.cwd) info.cwd = o.cwd;   // 它最后实际在哪个文件夹里干活
+      if (!info.last && o.type === 'assistant' && o.message) {
+        const t = textOf(o.message.content).trim();
+        if (t) info.last = t;
+      }
+      if (info.cwd && info.last) break;
+    }
+  } catch { /* 读不了就留空 */ }
+  transcriptCache.set(file, info);
+  return info;
+}
+
+// 文件夹名 -> 看得懂的项目名
+//   先看它实际在哪个作业文件夹里干活；在 projects 根目录开的，再看任务描述里有没有提到某个作业文件夹
+const ROOT_LABEL = '没归到作业（在 projects 根目录开的）';
+function projectOf(cwds, texts) {
+  for (const cwd of cwds) {
+    const m = /[\\/]projects[\\/]([^\\/]+)/i.exec(cwd || '');
+    if (m) return m[1].replace(/^\d{8}-/, '');
+  }
+  const root = cwds.map(c => /^(.*[\\/]projects)[\\/]?$/i.exec(c || '')).find(Boolean);
+  if (root) {
+    let names = [];
+    try { names = fs.readdirSync(root[1], { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name); } catch { }
+    const text = texts.join('\n');
+    for (const n of names) {
+      const bare = n.replace(/^\d{8}-/, '');
+      const last = bare.split('-').pop();
+      if (text.includes(n) || text.includes(bare) || (last.length >= 4 && text.includes(last))) return bare;
+    }
+    return ROOT_LABEL;
+  }
+  return path.basename(cwds.find(Boolean) || '') || '其他';
+}
+
+// 任务描述像 "some-slug" 这种英文短名时，不如用第一句话当标题
+const looksLikeSlug = s => !!s && !/[一-鿿\s]/.test(s);
+
+function clip(s, n) {
+  s = (s || '').replace(/```[\s\S]*?```/g, ' ').replace(/[#*`>|]/g, '').replace(/\s+/g, ' ').trim();
+  return s.length > n ? s.slice(0, n) + '…' : s;
+}
+
+function endsWithQuestion(s) {
+  return /[?？]\s*$/.test((s || '').trim());
+}
+
+// 颜色规则（只写在这一处）：
+//   red    等你回答：后台作业卡住(blocked)；或你开的终端停下时最后一句是问句；或出现认不出的等待状态
+//   yellow 正在干活：busy / working
+//   green  做完了 / 停着等你下一步
+function colorOf(a, job, lastText) {
+  const s = (job && job.state) || a.state || '';
+  const st = a.status || '';
+  if (s === 'blocked') return 'red';
+  if (s === 'working' || st === 'busy') return 'yellow';
+  if (st && st !== 'idle' && st !== 'busy') return 'red';
+  if (a.kind === 'interactive' && endsWithQuestion(lastText)) return 'red';
+  return 'green';
+}
+
+let listCache = { at: 0, data: null };
+async function collect() {
+  if (listCache.data && Date.now() - listCache.at < LIST_CACHE_MS) return listCache.data;
+  const agents = await runAgentsList();
+  const tmap = indexTranscripts();
+  const cards = agents.map(a => {
+    const isBg = a.kind === 'background';
+    const job = isBg && a.id ? readJson(path.join(JOBS_DIR, a.id, 'state.json')) : null;
+    const tfile = tmap.get(a.sessionId);
+    const t = tfile ? transcriptInfo(tfile) : null;
+    const sess = a.pid ? readJson(path.join(CLAUDE_DIR, 'sessions', a.pid + '.json')) : null;
+    if (sess && sess.status && sess.status !== a.status) a.status = sess.status;   // 会话文件更新更及时
+    let lastText = (job && (job.detail || (job.output && job.output.result))) || (t && t.last) || '';
+    if (a.status === 'waiting') {
+      lastText = '停在一个要你点的地方（比如权限确认、选项框），点卡片过去看看' + (lastText ? '。它上一句说：' + lastText : '');
+    }
+    const color = colorOf(a, job, t && t.last);
+    const updated = Math.max(
+      job && job.updatedAt ? Date.parse(job.updatedAt) : 0,
+      t ? t.mtime : 0,
+      a.startedAt || 0);
+    return {
+      key: a.id || a.sessionId,
+      id: a.id || null,
+      kind: a.kind,
+      alive: !!a.pid,
+      color,
+      title: clip(((job && !looksLikeSlug(job.intent) && job.intent) || (t && t.first) || (job && job.intent) || a.name), 60),
+      name: a.name || '',
+      project: projectOf([t && t.cwd, a.cwd], [(job && job.intent) || '', (t && t.first) || '']),
+      cwd: a.cwd,
+      detail: clip(lastText, 220),
+      startedAt: a.startedAt || 0,
+      updatedAt: updated,
+      canOpen: isBg ? 'attach' : (a.pid ? 'focus' : 'none'),
+      pid: a.pid || null,
+    };
+  });
+  listCache = { at: Date.now(), data: { now: Date.now(), cards } };
+  return listCache.data;
+}
+
+// ---------- 打开终端 ----------
+
+function findWt() {
+  const p = path.join(process.env.LOCALAPPDATA || '', 'Microsoft', 'WindowsApps', 'wt.exe');
+  return fs.existsSync(p) ? p : null;
+}
+
+function openTerminal(card) {
+  if (!/^[0-9a-f]{8}$/i.test(card.id || '')) throw new Error('这个会话没有可以接入的编号');
+  const cwd = card.cwd && fs.existsSync(card.cwd) ? card.cwd : os.homedir();
+  const wt = findWt();
+  if (wt) {
+    spawn(wt, ['-w', 'new', '--title', '工作台 · ' + (card.name || card.id), '-d', cwd,
+      'cmd.exe', '/k', 'claude', 'attach', card.id],
+      { detached: true, stdio: 'ignore' }).unref();
+  } else {
+    spawn('cmd.exe', ['/c', 'start', '"工作台"', '/d', cwd, 'cmd.exe', '/k', 'claude', 'attach', card.id],
+      { detached: true, stdio: 'ignore' }).unref();
+  }
+  return '已经打开新终端，接进了这个会话。在里面按 ← 回到总览；直接关掉窗口也不会停掉它。';
+}
+
+// 你自己开的终端会话：尽量把它所在的窗口切到最前面
+function focusWindow(pid) {
+  const script = `
+$ErrorActionPreference='SilentlyContinue'
+$p = ${Number(pid)}
+for ($i=0; $i -lt 6 -and $p; $i++) {
+  $proc = Get-Process -Id $p
+  if ($proc -and $proc.MainWindowHandle -ne 0) {
+    $ws = New-Object -ComObject WScript.Shell
+    if ($ws.AppActivate($proc.Id)) { 'ok'; exit }
+  }
+  $p = (Get-CimInstance Win32_Process -Filter "ProcessId=$p").ParentProcessId
+}
+'fail'`;
+  return new Promise(resolve => {
+    execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
+      { timeout: 10000, windowsHide: true },
+      (err, stdout) => resolve(!err && /ok/.test(stdout || '')));
+  });
+}
+
+// ---------- 打开工作台窗口 ----------
+
+function openAppWindow() {
+  const url = `http://${HOST}:${PORT}/`;
+  const candidates = [
+    path.join(process.env['ProgramFiles(x86)'] || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    path.join(process.env.ProgramFiles || '', 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    path.join(process.env.ProgramFiles || '', 'Google', 'Chrome', 'Application', 'chrome.exe'),
+  ];
+  const browser = candidates.find(p => p && fs.existsSync(p));
+  if (browser) {
+    spawn(browser, ['--app=' + url, '--window-size=560,900'], { detached: true, stdio: 'ignore' }).unref();
+  } else {
+    spawn('cmd.exe', ['/c', 'start', '', url], { detached: true, stdio: 'ignore' }).unref();
+  }
+}
+
+// ---------- HTTP ----------
+
+let lastSeen = Date.now();
+
+function send(res, code, type, body) {
+  res.writeHead(code, { 'Content-Type': type, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+  res.end(body);
+}
+const json = (res, code, obj) => send(res, code, 'application/json; charset=utf-8', JSON.stringify(obj));
+const okOrigins = [`http://${HOST}:${PORT}`, `http://localhost:${PORT}`];
+
+const server = http.createServer(async (req, res) => {
+  // 只接受本机地址访问，挡住别的网页借浏览器来调用
+  if (req.headers.host !== `${HOST}:${PORT}` && req.headers.host !== `localhost:${PORT}`) {
+    return send(res, 403, 'text/plain; charset=utf-8', 'forbidden');
+  }
+  lastSeen = Date.now();
+  const url = new URL(req.url, `http://${HOST}:${PORT}`);
+
+  try {
+    if (req.method === 'GET' && url.pathname === '/') {
+      return send(res, 200, 'text/html; charset=utf-8', fs.readFileSync(PAGE));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/sessions') {
+      return json(res, 200, await collect());
+    }
+    if (req.method === 'POST' && url.pathname === '/api/open') {
+      const origin = req.headers.origin;
+      if (req.headers['x-workbench'] !== '1' || (origin && !okOrigins.includes(origin))) {
+        return json(res, 403, { ok: false, msg: '拒绝' });
+      }
+      let body = '';
+      for await (const chunk of req) { body += chunk; if (body.length > 4096) break; }
+      let key; try { key = JSON.parse(body).key; } catch { }
+      listCache.at = 0;
+      const data = await collect();
+      const card = data.cards.find(c => c.key === key);
+      if (!card) return json(res, 404, { ok: false, msg: '找不到这个会话，可能已经关掉了' });
+      if (card.canOpen === 'attach') return json(res, 200, { ok: true, msg: openTerminal(card) });
+      if (card.canOpen === 'focus') {
+        const ok = await focusWindow(card.pid);
+        return json(res, 200, ok
+          ? { ok: true, msg: '已把它所在的终端窗口切到最前面。如果那个窗口有好几个标签页，再点一下对应的标签。' }
+          : { ok: false, msg: '这个会话开在你自己打开的终端里，没能自动切过去。请在任务栏找到那个终端窗口。' });
+      }
+      return json(res, 200, { ok: false, msg: '这个会话已经不在运行了' });
+    }
+    send(res, 404, 'text/plain; charset=utf-8', 'not found');
+  } catch (e) {
+    json(res, 500, { ok: false, msg: '读取失败：' + (e && e.message ? e.message.slice(0, 200) : '未知错误') });
+  }
+});
+
+server.on('error', e => {
+  if (e.code === 'EADDRINUSE') {
+    // 已经在运行了：只打开窗口
+    if (OPEN_WINDOW) openAppWindow();
+    setTimeout(() => process.exit(0), 500);
+  } else {
+    console.error(e);
+    process.exit(1);
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`agent 工作台已启动：http://${HOST}:${PORT}/`);
+  if (OPEN_WINDOW) openAppWindow();
+  setInterval(() => {
+    if (Date.now() - lastSeen > IDLE_EXIT_MS) process.exit(0);
+  }, 60 * 1000).unref();
+});
